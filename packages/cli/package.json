@@ -1,0 +1,13 @@
+{
+  "name": "@cchub/cli",
+  "version": "0.1.0",
+  "type": "module",
+  "bin": {
+    "cchub": "dist/index.js"
+  },
+  "dependencies": {
+    "@cchub/core": "0.1.0",
+    "commander": "^12.1.0",
+    "@cchub/daemon": "0.1.0"
+  }
+}

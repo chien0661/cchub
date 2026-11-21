@@ -1,0 +1,510 @@
+/**
+ * Telegram bridge: one bot, one forum supergroup, one topic per Claude session.
+ *  - text in a session topic  -> typed into that Claude session
+ *  - Claude's final reply     -> posted in the topic
+ *  - permission requests      -> Allow / Deny buttons (falls back to the terminal on timeout)
+ * Only users in config.telegram.allowedUsers are obeyed.
+ * Sessions may live on this machine or on nodes connected to the hub (see nodes.ts).
+ */
+import crypto from 'node:crypto';
+import https from 'node:https';
+import path from 'node:path';
+import { Bot, InlineKeyboard, InputFile, type Context } from 'grammy';
+import { ipv4Agent, loadConfig, paths, readJson, saveConfig, writeJson, type HubConfig, type Session } from '@cchub/core';
+import { describeTool, TRUST_MSG, type PermissionDecision } from './manager.js';
+import { keyOf, splitKey, type Fleet, type FSession, type NodeApi, type ProjectInfo } from './nodes.js';
+
+type Log = (...a: unknown[]) => void;
+
+interface TgState { topics: Record<string, number> }
+const stateFile = () => path.join(paths.home, 'telegram.json');
+/** Topic keys are "<machine>:<id>"; older state used bare ids for this machine. */
+function loadState(localMachine: string): TgState {
+  const st = readJson<TgState>(stateFile(), { topics: {} });
+  for (const k of Object.keys(st.topics)) {
+    if (!k.includes(':')) { st.topics[`${localMachine}:${k}`] = st.topics[k]; delete st.topics[k]; }
+  }
+  return st;
+}
+const saveState = (s: TgState) => writeJson(stateFile(), s);
+
+const MAX = 3900;
+const ICON: Record<Session['status'], string> = { starting: '⏳', idle: '🟢', working: '🔵', waiting: '🟠', exited: '⚫' };
+
+/** Split long text on line boundaries into Telegram-sized chunks. */
+export function chunk(text: string, max = MAX): string[] {
+  const out: string[] = [];
+  let cur = '';
+  for (const line of text.split('\n')) {
+    if (line.length > max) {
+      if (cur) { out.push(cur); cur = ''; }
+      for (let i = 0; i < line.length; i += max) out.push(line.slice(i, i + max));
+      continue;
+    }
+    if (cur.length + line.length + 1 > max) { out.push(cur); cur = line; }
+    else cur = cur ? `${cur}\n${line}` : line;
+  }
+  if (cur) out.push(cur);
+  return out;
+}
+
+export const HELP = `CCHub bot
+In the General topic:
+  /machines — connected machines
+  /libsync — pull the shared library on every machine
+  /projects — registered projects (all machines)
+  /sessions — sessions and their state
+  /new [machine:]<project> [wt] [mode=default|auto|plan|acceptEdits] — start Claude (wt = git worktree)
+In a session topic:
+  just type — sent to Claude
+  /screen [lines] — current terminal screen
+  /esc — interrupt (Esc)     /keys <k…> — raw keys (e.g. /keys Down Enter)
+  /trust — answer Yes to "trust this folder"
+  /resume — restart an exited session   /kill — end it
+Setup:
+  /whoami — your Telegram user id
+  /bind — use this forum group for session topics`;
+
+/** Download a Telegram file (over IPv4) into memory; the session's machine stores it. */
+async function downloadFile(bot: Bot, token: string, fileId: string, name?: string): Promise<{ name: string; data: Buffer }> {
+  const f = await bot.api.getFile(fileId);
+  if (!f.file_path) throw new Error('Telegram did not return a file path (files over 20 MB cannot be downloaded by bots)');
+  const data = await new Promise<Buffer>((resolve, reject) => {
+    https.get(`https://api.telegram.org/file/bot${token}/${f.file_path}`, { agent: ipv4Agent }, (res) => {
+      if (res.statusCode !== 200) { res.resume(); return reject(new Error(`download failed: HTTP ${res.statusCode}`)); }
+      const parts: Buffer[] = [];
+      res.on('data', (c: Buffer) => parts.push(c));
+      res.on('end', () => resolve(Buffer.concat(parts)));
+      res.on('error', reject);
+    }).on('error', reject);
+  });
+  return { name: name ?? path.basename(f.file_path), data };
+}
+
+function ago(iso?: string): string {
+  if (!iso) return 'never';
+  const m = Math.round((Date.now() - Date.parse(iso)) / 60000);
+  return m < 1 ? 'just now' : m < 60 ? `${m}m ago` : m < 1440 ? `${Math.round(m / 60)}h ago` : `${Math.round(m / 1440)}d ago`;
+}
+
+/** Pull Claude's latest narration line and the spinner/elapsed line out of a screen capture. */
+export function progressFromScreen(screen: string): { note?: string; elapsed?: string } {
+  const lines = screen.split('\n').map((l) => l.trim()).filter(Boolean);
+  let note: string | undefined;
+  let elapsed: string | undefined;
+  for (const l of lines) {
+    // "● Some narration" but not tool calls like "● Bash(...)" / "● Read 1 file"
+    if (/^● /.test(l) && !/^● [A-Z][A-Za-z]+(\(|\s\d)/.test(l)) note = l.slice(2).replace(/\s*·\s*summary$/, '');
+    const m = /^[^\w\s❯⎿│─]\s+\S.*?\((\d+[hms][^·)]*)/.exec(l);
+    if (m && /…/.test(l)) elapsed = m[1].trim();
+  }
+  return { note, elapsed };
+}
+
+export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Promise<Bot> {
+  // node-fetch (used by grammY on Node) accepts an agent: force IPv4, see core/net.ts
+  const bot = new Bot(cfg.telegram.token!, { client: { baseFetchConfig: { agent: ipv4Agent, compress: true } as any } });
+  const me = await bot.api.getMe();
+  const state = loadState(fleet.localMachine);
+  saveState(state);
+  const pending = new Map<string, { key: string; resolve: (d: PermissionDecision | undefined) => void; messageId?: number; label: string }>();
+
+  const allowed = (id?: number) => !!id && loadConfig().telegram.allowedUsers.includes(id);
+  const chatId = () => loadConfig().telegram.chatId;
+  const keyForThread = (thread?: number) => thread ? Object.entries(state.topics).find(([, t]) => t === thread)?.[0] : undefined;
+  const sessionForThread = (thread?: number) => { const k = keyForThread(thread); return k ? fleet.find(k) : undefined; };
+  const nodeOf = (s: FSession): NodeApi => fleet.node(s.machine);
+  const label = (s: FSession) => (s.machine === fleet.localMachine ? '' : `[${s.machine}] `);
+
+  const safe = async <T>(what: string, fn: () => Promise<T>): Promise<T | undefined> => {
+    try { return await fn(); } catch (e: any) { log(`telegram ${what}:`, e.description ?? e.message); return undefined; }
+  };
+
+  async function sendToSession(s: FSession, text: string, extra: Record<string, unknown> = {}) {
+    const chat = chatId();
+    const thread = state.topics[keyOf(s)];
+    if (!chat || !thread) return undefined;
+    return safe('send', () => bot.api.sendMessage(chat, text, { message_thread_id: thread, ...extra } as any));
+  }
+
+  async function postLong(s: FSession, text: string, prefix = '') {
+    const chat = chatId();
+    const thread = state.topics[keyOf(s)];
+    if (!chat || !thread) return;
+    if (text.length > MAX * 4) {
+      await safe('document', () => bot.api.sendDocument(chat, new InputFile(Buffer.from(text), `reply-${s.id}.md`), { message_thread_id: thread, caption: `${prefix}(long reply attached)` }));
+      return;
+    }
+    const parts = chunk(text);
+    for (let i = 0; i < parts.length; i++) {
+      await sendToSession(s, (i === 0 ? prefix : '') + parts[i]);
+    }
+  }
+
+  const creating = new Map<string, Promise<number | undefined>>();
+  async function ensureTopic(s: FSession): Promise<number | undefined> {
+    const chat = chatId();
+    const key = keyOf(s);
+    if (!chat) return undefined;
+    if (state.topics[key]) return state.topics[key];
+    if (s.status === 'exited') return undefined;
+    if (!creating.has(key)) {
+      creating.set(key, (async () => {
+        const t = await safe('createForumTopic', () => bot.api.createForumTopic(chat, `${label(s)}${s.project} · ${s.title}`.slice(0, 128)));
+        if (!t) return undefined;
+        state.topics[key] = t.message_thread_id;
+        saveState(state);
+        await sendToSession(s, `${ICON[s.status]} Session ${s.id} — ${s.project}${label(s) ? ` on ${s.machine}` : ''}\n${s.cwd}${s.worktree ? `\nbranch ${s.worktree.branch}` : ''}\n\nType here to talk to Claude. /screen /esc /kill`);
+        return t.message_thread_id;
+      })().finally(() => creating.delete(key)));
+    }
+    return creating.get(key);
+  }
+
+  // ---------- events from sessions ----------
+  const lastStatus = new Map<string, Session['status']>();
+  fleet.on('session', async (s) => {
+    await ensureTopic(s);
+    const prev = lastStatus.get(keyOf(s));
+    lastStatus.set(keyOf(s), s.status);
+    if (prev && prev !== 'exited' && s.status === 'exited') await sendToSession(s, '⚫ Session exited. /resume to continue the conversation, /kill to close.');
+    if (prev === 'exited' && s.status === 'starting') await sendToSession(s, '⏳ Resuming…');
+  });
+  // ---------- progress while Claude works: typing indicator + one self-updating status message ----------
+  const progress = new Map<string, { startedAt: number; lastEdit: number; messageId?: number; text?: string }>();
+  const PROGRESS_EVERY = 120_000;
+  let progressBusy = false;
+  const progressTimer = setInterval(async () => {
+    const chat = chatId();
+    if (!chat || progressBusy) return;
+    progressBusy = true;
+    try { await progressTick(chat); } finally { progressBusy = false; }
+  }, 5000);
+  progressTimer.unref();
+  async function progressTick(chat: number) {
+    for (const s of fleet.all()) {
+      const key = keyOf(s);
+      const thread = state.topics[key];
+      if (!thread) continue;
+      if (s.status !== 'working' || !nodeOf(s).online) { progress.delete(key); continue; }
+      let p = progress.get(key);
+      if (!p) { p = { startedAt: Date.now(), lastEdit: Date.now() }; progress.set(key, p); }
+      void bot.api.sendChatAction(chat, 'typing', { message_thread_id: thread }).catch(() => {});
+      if (Date.now() - p.lastEdit < PROGRESS_EVERY) continue;
+      p.lastEdit = Date.now();
+      let info: { note?: string; elapsed?: string } = {};
+      try { info = progressFromScreen(await nodeOf(s).screen(s.id, 40)); } catch { /* window gone / offline */ }
+      const mins = Math.round((Date.now() - p.startedAt) / 60000);
+      const text = `⏳ Working${info.elapsed ? ` (${info.elapsed})` : mins ? ` (${mins}m+)` : ''}${info.note ? `\n${info.note.slice(0, 500)}` : ''}\n/screen for details, /esc to interrupt`;
+      if (text === p.text) continue;
+      p.text = text;
+      if (p.messageId) {
+        const ok = await safe('edit progress', () => bot.api.editMessageText(chat, p!.messageId!, text));
+        if (ok) continue;
+      }
+      const m = await sendToSession(s, text, { disable_notification: true });
+      if (m) p.messageId = m.message_id;
+    }
+  }
+
+  fleet.on('reply', (s, text) => {
+    const p = progress.get(keyOf(s));
+    progress.delete(keyOf(s));
+    const chat = chatId();
+    if (p?.messageId && chat) void safe('delete progress', () => bot.api.deleteMessage(chat, p.messageId!));
+    void postLong(s, text, '🤖 ');
+  });
+  fleet.on('notification', async (s, n) => {
+    if (n.type === 'trust_prompt') {
+      await ensureTopic(s);
+      await sendToSession(s, `🟠 ${TRUST_MSG}.\n${s.cwd}`, { reply_markup: new InlineKeyboard().text('✅ Trust', `trust:${keyOf(s)}`).text('🛑 Kill', `kill:${keyOf(s)}`) });
+    } else if (n.type === 'permission_prompt') {
+      // handled by the PermissionRequest buttons unless nobody is waiting on them
+      if (![...pending.values()].some((p) => p.key === keyOf(s))) await sendToSession(s, `🟠 ${s.waitingFor ?? n.message}\nAnswer in the terminal or use /screen and /keys.`);
+    } else if (n.type === 'elicitation_dialog' || n.type === 'agent_needs_input') {
+      await sendToSession(s, `🟠 ${n.message}\n/screen to see the question, reply with text or /keys.`);
+    }
+  });
+  async function closeTopic(key: string) {
+    const chat = chatId();
+    const thread = state.topics[key];
+    if (chat && thread) {
+      await safe('send', () => bot.api.sendMessage(chat, '✖ Session closed.', { message_thread_id: thread }));
+      await safe('closeForumTopic', () => bot.api.closeForumTopic(chat, thread));
+    }
+    delete state.topics[key];
+    lastStatus.delete(key);
+    saveState(state);
+  }
+  fleet.on('removed', (s) => closeTopic(keyOf(s)));
+
+  // machines coming and going
+  const offlineTimers = new Map<string, NodeJS.Timeout>();
+  const announcedOffline = new Set<string>();
+  fleet.on('machine', async (n) => {
+    const chat = chatId();
+    if (n.online) {
+      clearTimeout(offlineTimers.get(n.machine));
+      offlineTimers.delete(n.machine);
+      if (announcedOffline.delete(n.machine) && chat) await safe('send', () => bot.api.sendMessage(chat, `🖥 ${n.machine} is back online.`));
+      // sessions closed while the machine was away
+      const live = new Set(n.sessions().map((s) => s.id));
+      for (const key of Object.keys(state.topics)) {
+        const k = splitKey(key);
+        if (k.machine === n.machine && !live.has(k.id)) await closeTopic(key);
+      }
+    } else if (!offlineTimers.has(n.machine)) {
+      // brief network blips are not worth a message
+      offlineTimers.set(n.machine, setTimeout(async () => {
+        offlineTimers.delete(n.machine);
+        if (n.online || !chatId()) return;
+        announcedOffline.add(n.machine);
+        await safe('send', () => bot.api.sendMessage(chatId()!, `🖥 ${n.machine} went offline. Its sessions keep running there; they reconnect when it is back.`));
+      }, 60_000));
+    }
+  });
+
+  // ---------- remote permission approvals ----------
+  fleet.permissionHandler = (s, tool, input) => new Promise<PermissionDecision | undefined>((resolve) => {
+    if (!chatId() || !state.topics[keyOf(s)]) return resolve(undefined);
+    const id = crypto.randomBytes(4).toString('hex');
+    const label = describeTool(tool, input);
+    const timeoutSec = loadConfig().telegram.permissionTimeout;
+    const timer = setTimeout(() => finish(undefined, `⌛ No answer in ${timeoutSec}s — asked in the terminal instead.`), timeoutSec * 1000);
+    const finish = (d: PermissionDecision | undefined, note: string) => {
+      const p = pending.get(id);
+      if (!p) return;
+      pending.delete(id);
+      clearTimeout(timer);
+      resolve(d);
+      if (p.messageId) void safe('edit', () => bot.api.editMessageText(chatId()!, p.messageId!, `${p.label}\n\n${note}`));
+    };
+    pending.set(id, { key: keyOf(s), resolve: (d) => finish(d, d?.behavior === 'allow' ? '✅ Allowed' : '❌ Denied'), label: `🔐 ${label}` });
+    void sendToSession(s, `🔐 ${label}`, {
+      reply_markup: new InlineKeyboard().text('✅ Allow', `perm:${id}:allow`).text('❌ Deny', `perm:${id}:deny`),
+    }).then((m) => { const p = pending.get(id); if (p && m) p.messageId = m.message_id; });
+  });
+
+  // ---------- inbound ----------
+  bot.command('whoami', (ctx) => ctx.reply(`Your Telegram user id: ${ctx.from?.id}\nAdd it with: cchub telegram allow ${ctx.from?.id}`));
+
+  // Everything below requires an allowed user.
+  bot.use(async (ctx, next) => {
+    if (!allowed(ctx.from?.id)) {
+      if (ctx.from?.id === me.id) return; // our own service messages (e.g. topic created)
+      if (ctx.from?.username === 'GroupAnonymousBot') {
+        // anonymous admins have no user id, so we cannot check the allowlist
+        if (ctx.message?.text?.startsWith('/')) await ctx.reply('Turn off "Remain anonymous" in your admin rights for this group, otherwise I cannot tell who you are.').catch(() => {});
+        return;
+      }
+      if (ctx.from) log(`telegram: ignored user ${ctx.from.id} (${ctx.from.username ?? ''})`);
+      if (ctx.callbackQuery) await ctx.answerCallbackQuery({ text: 'Not allowed' }).catch(() => {});
+      return;
+    }
+    await next();
+  });
+
+  bot.command('bind', async (ctx) => {
+    if (ctx.chat.type !== 'supergroup' || !(ctx.chat as any).is_forum) return ctx.reply('Use /bind in a supergroup with Topics enabled (bot must be admin with "Manage topics").');
+    const c = loadConfig();
+    c.telegram.chatId = ctx.chat.id;
+    saveConfig(c);
+    const live = fleet.all().filter((s) => s.status !== 'exited');
+    await ctx.reply(`Bound. New sessions get a topic here. ${live.length} running session(s) will get topics now.`);
+    for (const s of live) await ensureTopic(s);
+  });
+
+  bot.command('help', (ctx) => ctx.reply(HELP));
+  bot.command('start', (ctx) => ctx.reply(HELP));
+
+  const nodes = () => [...fleet.nodes.values()].sort((a, b) => Number(b.local) - Number(a.local) || a.machine.localeCompare(b.machine));
+  const multi = () => fleet.nodes.size > 1;
+  /** Projects per online machine (offline machines are skipped). */
+  async function allProjects(): Promise<{ node: NodeApi; projects: ProjectInfo[]; error?: string }[]> {
+    return Promise.all(nodes().filter((n) => n.online).map(async (node) => {
+      try { return { node, projects: await node.projects() }; } catch (e: any) { return { node, projects: [], error: e.message }; }
+    }));
+  }
+
+  bot.command('machines', (ctx) => ctx.reply(nodes().map((n) => {
+    const count = n.sessions().filter((s) => s.status !== 'exited').length;
+    const where = n.local ? ' (hub, this machine)' : '';
+    const seen = n.online ? '' : ` — offline, last seen ${ago((n as any).lastSeen)}`;
+    return `${n.online ? '🟢' : '⚫'} ${n.machine}${where} — ${count} running session(s)${seen}`;
+  }).join('\n') + (multi() ? '' : '\n\nAdd a machine on the hub: cchub hub add-machine <name>')));
+
+  bot.command('libsync', async (ctx) => {
+    await ctx.reply('🔄 Pulling the shared library on every machine…');
+    const results = await fleet.syncLibrary();
+    return ctx.reply(results.map((r) => `${r.ok ? '✅' : '❌'} ${r.machine}: ${r.summary}`).join('\n') || 'No machines.');
+  });
+
+  bot.command('projects', async (ctx) => {
+    const groups = await allProjects();
+    const lines: string[] = [];
+    for (const g of groups) {
+      if (multi()) lines.push(`🖥 ${g.node.machine}${g.error ? ` — ❌ ${g.error}` : ''}`);
+      for (const p of g.projects) lines.push(`${multi() ? '  ' : ''}• ${p.name} — ${p.plugins.join(', ') || 'no plugins'}`);
+    }
+    for (const n of nodes()) if (!n.online) lines.push(`⚫ ${n.machine} — offline`);
+    return ctx.reply(lines.length ? lines.join('\n') : 'No projects. Add one with: cchub project add <dir>');
+  });
+
+  bot.command('sessions', (ctx) => {
+    const lines: string[] = [];
+    for (const n of nodes()) {
+      const list = n.sessions();
+      if (!list.length) continue;
+      if (multi()) lines.push(`🖥 ${n.machine}${n.online ? '' : ' (offline)'}`);
+      for (const s of list) lines.push(`${multi() ? '  ' : ''}${ICON[s.status]} ${s.id} ${s.project} — ${s.title}${s.waitingFor ? `\n    ⚠ ${s.waitingFor}` : ''}`);
+    }
+    return ctx.reply(lines.length ? lines.join('\n') : 'No sessions. /new <project>');
+  });
+
+  bot.command('new', async (ctx) => {
+    const args = ctx.match.split(/\s+/).filter(Boolean);
+    const target = args.find((a) => !a.includes('=') && a !== 'wt');
+    if (!target) return ctx.reply('Usage: /new [machine:]<project> [wt] [mode=default]');
+    const mode = args.find((a) => a.startsWith('mode='))?.slice(5);
+    const [machine, project] = target.includes(':') ? target.split(':', 2) : [undefined, target];
+    try {
+      let node: NodeApi;
+      if (machine) node = fleet.node(machine);
+      else {
+        const hits = (await allProjects()).filter((g) => g.projects.some((p) => p.name === project)).map((g) => g.node);
+        if (!hits.length) {
+          const off = nodes().filter((n) => !n.online).map((n) => n.machine);
+          return ctx.reply(`❌ No online machine has project "${project}".${off.length ? ` Offline: ${off.join(', ')}.` : ''} /projects`);
+        }
+        if (hits.length > 1) return ctx.reply(`"${project}" exists on ${hits.map((n) => n.machine).join(', ')}. Use /new <machine>:${project}`);
+        node = hits[0];
+      }
+      const s = await node.create(project, { worktree: args.includes('wt'), claudeArgs: mode ? ['--permission-mode', mode] : [] });
+      await ctx.reply(`⏳ Started ${s.id} for ${project}${multi() ? ` on ${node.machine}` : ''}. Look for its topic.`);
+    } catch (e: any) {
+      await ctx.reply(`❌ ${e.message}`);
+    }
+  });
+
+  const inSession = (ctx: Context): FSession | undefined => sessionForThread(ctx.message?.message_thread_id);
+  /** Reply explaining why this topic has no reachable session; true if handled. */
+  const explainMissing = async (ctx: Context): Promise<boolean> => {
+    const key = keyForThread(ctx.message?.message_thread_id);
+    if (!key) return false;
+    const { machine } = splitKey(key);
+    const n = fleet.nodes.get(machine);
+    await ctx.reply(n && !n.online ? `⚫ ${machine} is offline. Its sessions keep running there; try again when it reconnects.` : 'This session no longer exists. /sessions');
+    return true;
+  };
+  const needSession = async (ctx: Context, fn: (s: FSession, n: NodeApi) => Promise<unknown> | unknown) => {
+    const s = inSession(ctx);
+    if (!s) { if (!(await explainMissing(ctx))) await ctx.reply('Use this inside a session topic.'); return; }
+    const n = nodeOf(s);
+    if (!n.online) { await explainMissing(ctx); return; }
+    try { await fn(s, n); } catch (e: any) { await ctx.reply(`❌ ${e.message}`); }
+  };
+
+  bot.command('screen', (ctx) => needSession(ctx, async (s, node) => {
+    const n = Math.min(Number(ctx.match) || 40, 200);
+    const text = (await node.screen(s.id, n)).split('\n').map((l) => l.replace(/\s+$/, '')).join('\n').replace(/\n{3,}/g, '\n\n');
+    for (const part of chunk(text || '(empty)', 3800)) await ctx.reply('```\n' + part.replace(/```/g, "'''") + '\n```', { parse_mode: 'Markdown' }).catch(() => ctx.reply(part));
+  }));
+  bot.command('esc', (ctx) => needSession(ctx, async (s, n) => { await n.interrupt(s.id); return ctx.reply('⎋ Esc sent'); }));
+  bot.command('keys', (ctx) => needSession(ctx, async (s, n) => {
+    const keys = ctx.match.split(/\s+/).filter(Boolean);
+    if (!keys.length) return ctx.reply('Usage: /keys Down Enter   (tmux key names: Enter Escape Up Down Tab C-c 1 2 …)');
+    await n.keys(s.id, keys);
+    return ctx.reply(`⌨ ${keys.join(' ')}`);
+  }));
+  bot.command('trust', (ctx) => needSession(ctx, async (s, n) => { await n.trust(s.id); return ctx.reply('✅ Trusted'); }));
+  bot.command('resume', (ctx) => needSession(ctx, (s, n) => n.resume(s.id)));
+  bot.command('kill', (ctx) => needSession(ctx, (s, n) => n.kill(s.id)));
+  bot.command('status', (ctx) => needSession(ctx, (s) => ctx.reply(`${ICON[s.status]} ${s.status}${s.waitingFor ? ` — ${s.waitingFor}` : ''}\n${s.machine}: ${s.cwd}`)));
+
+  bot.on('callback_query:data', async (ctx) => {
+    const data = ctx.callbackQuery.data;
+    const kind = data.slice(0, data.indexOf(':'));
+    const rest = data.slice(kind.length + 1);
+    const [id, action] = rest.split(':');
+    // trust/kill carry a session key "<machine>:<id>" (older buttons: bare id on this machine)
+    const target = () => {
+      const s = fleet.find(rest.includes(':') ? rest : `${fleet.localMachine}:${rest}`);
+      if (!s) throw new Error('session not found');
+      return { s, n: nodeOf(s) };
+    };
+    try {
+      if (kind === 'perm') {
+        const p = pending.get(id);
+        if (!p) return ctx.answerCallbackQuery({ text: 'Already answered or expired' });
+        p.resolve(action === 'allow' ? { behavior: 'allow' } : { behavior: 'deny', message: 'Denied from Telegram' });
+        return ctx.answerCallbackQuery({ text: action === 'allow' ? 'Allowed' : 'Denied' });
+      }
+      if (kind === 'trust') { const { s, n } = target(); await n.trust(s.id); await ctx.editMessageReplyMarkup(); return ctx.answerCallbackQuery({ text: 'Trusted' }); }
+      if (kind === 'kill') { const { s, n } = target(); await n.kill(s.id); return ctx.answerCallbackQuery({ text: 'Killed' }); }
+      return ctx.answerCallbackQuery();
+    } catch (e: any) {
+      return ctx.answerCallbackQuery({ text: e.message.slice(0, 190) });
+    }
+  });
+
+  // Photos / files (optionally with a caption): save them and point Claude at the file.
+  bot.on(['message:photo', 'message:document'], async (ctx) => {
+    const s = inSession(ctx);
+    if (!s) { if (!(await explainMissing(ctx))) await ctx.reply('Send files inside a session topic.'); return; }
+    const node = nodeOf(s);
+    if (!node.online) return explainMissing(ctx);
+    if (s.status === 'exited') return ctx.reply('Session has exited. /resume first.');
+    try {
+      const m = ctx.message;
+      const file = m.photo ? m.photo[m.photo.length - 1] : m.document!;
+      const f = await downloadFile(bot, cfg.telegram.token!, file.file_id, m.document?.file_name ?? (m.photo ? 'photo.jpg' : undefined));
+      const saved = await node.upload(s.id, f.name, f.data);
+      const kind = m.photo ? 'an image' : 'a file';
+      const text = `${m.caption?.trim() || `(no caption — look at ${kind} I sent)`}\n\n[The user attached ${kind} from Telegram: ${saved} — read it with the Read tool]`;
+      await node.send(s.id, text);
+      await ctx.react('👀').catch(() => {});
+    } catch (e: any) {
+      await ctx.reply(`❌ ${e.message}`);
+    }
+  });
+
+  bot.on('message:text', async (ctx) => {
+    const s = inSession(ctx);
+    if (!s) {
+      if (await explainMissing(ctx)) return;
+      if (ctx.chat.id === chatId() || ctx.chat.type === 'private') await ctx.reply('Not a session topic. /sessions, /new <project>, /help');
+      return;
+    }
+    const node = nodeOf(s);
+    if (!node.online) return explainMissing(ctx);
+    if (s.status === 'exited') return ctx.reply('Session has exited. /resume first.');
+    if (s.waitingFor === TRUST_MSG) return ctx.reply('Claude is waiting for the folder-trust answer: /trust');
+    try {
+      await node.send(s.id, ctx.message.text);
+      await ctx.react('👀').catch(() => {});
+    } catch (e: any) {
+      await ctx.reply(`❌ ${e.message}`);
+    }
+  });
+
+  bot.catch((e) => log('telegram error:', e.message));
+  await bot.api.setMyCommands([
+    { command: 'sessions', description: 'List sessions' },
+    { command: 'new', description: 'Start Claude: /new <project> [wt]' },
+    { command: 'projects', description: 'List projects' },
+    { command: 'machines', description: 'Connected machines' },
+    { command: 'libsync', description: 'Pull the shared library everywhere' },
+    { command: 'screen', description: 'Show the terminal (in a topic)' },
+    { command: 'esc', description: 'Interrupt (in a topic)' },
+    { command: 'keys', description: 'Send keys (in a topic)' },
+    { command: 'trust', description: 'Trust the folder (in a topic)' },
+    { command: 'resume', description: 'Resume an exited session' },
+    { command: 'kill', description: 'End the session' },
+    { command: 'whoami', description: 'Your user id' },
+    { command: 'bind', description: 'Use this group for topics' },
+    { command: 'help', description: 'Help' },
+  ]).catch(() => {});
+  // keep updates that arrived while the daemon was restarting (Telegram holds them ~24h)
+  void bot.start({ drop_pending_updates: false, onStart: () => log(`telegram: @${me.username} polling, chat ${chatId() ?? '(not bound: /bind in a forum group)'}`) });
+  return bot;
+}

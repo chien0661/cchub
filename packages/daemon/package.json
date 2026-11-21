@@ -1,0 +1,14 @@
+{
+  "name": "@cchub/daemon",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "dist/main.js",
+  "dependencies": {
+    "@cchub/core": "0.1.0",
+    "grammy": "^1.46.0",
+    "ws": "^8.23.0"
+  },
+  "devDependencies": {
+    "@types/ws": "^8.18.2"
+  }
+}

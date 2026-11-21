@@ -1,0 +1,91 @@
+/**
+ * Node side of the multi-machine link: dial out to the hub, keep reconnecting, serve its
+ * requests with the local SessionManager and forward session events / permission requests.
+ * Without the hub everything keeps working locally (CLI, tmux; permissions fall back to the terminal).
+ */
+import WebSocket from 'ws';
+import type { Session } from '@cchub/core';
+import type { PermissionDecision, SessionManager } from './manager.js';
+import { LocalNode, NODE_METHODS } from './nodes.js';
+import { Peer } from './rpc.js';
+import { PING_MS } from './hub.js';
+
+type Log = (...a: unknown[]) => void;
+
+export interface LinkOptions {
+  url: string;
+  token: string;
+  machine: string;
+  /** Seconds the hub may take to answer a permission request (its Allow/Deny timeout). */
+  permissionTimeout: number;
+}
+
+export interface LinkHandle {
+  connected(): boolean;
+  /** Call a hub method (e.g. 'librarySync'). */
+  call<T>(method: string, args: unknown[], timeoutMs?: number): Promise<T>;
+  close(): void;
+}
+
+export function startLink(opts: LinkOptions, mgr: SessionManager, log: Log): LinkHandle {
+  const local = new LocalNode(opts.machine, mgr);
+  let peer: Peer | undefined;
+  let stopped = false;
+  let delay = 1000;
+  let retry: NodeJS.Timeout | undefined;
+  let lastError = '';
+
+  const connect = () => {
+    if (stopped) return;
+    const ws = new WebSocket(opts.url, {
+      headers: { authorization: `Bearer ${opts.token}`, 'x-cchub-machine': opts.machine },
+      maxPayload: 64 << 20,
+      handshakeTimeout: 10_000,
+    });
+    let watchdog: NodeJS.Timeout | undefined;
+    const feed = () => { clearTimeout(watchdog); watchdog = setTimeout(() => ws.terminate(), PING_MS * 2.5); };
+
+    ws.on('open', () => {
+      delay = 1000;
+      lastError = '';
+      const p = new Peer(ws);
+      peer = p;
+      feed();
+      log(`link: connected to hub ${opts.url} as "${opts.machine}"`);
+      p.handler = async (m, a) => {
+        if (m === 'state') return { sessions: mgr.list() };
+        if (!(NODE_METHODS as readonly string[]).includes(m)) throw new Error(`unknown method ${m}`);
+        return (local as any)[m](...a);
+      };
+    });
+    ws.on('ping', feed);
+    ws.on('error', (e) => {
+      if (e.message !== lastError) log(`link: ${e.message}${/401/.test(e.message) ? ' (wrong token or machine name: cchub node join …)' : ''}`);
+      lastError = e.message;
+    });
+    ws.on('close', () => {
+      clearTimeout(watchdog);
+      if (peer?.ws === ws) { peer = undefined; log('link: disconnected from hub, retrying'); }
+      if (!stopped) { retry = setTimeout(connect, delay); delay = Math.min(delay * 2, 30_000); }
+    });
+  };
+
+  const fwd = (name: string) => (...a: unknown[]) => peer?.notify(name, ...a);
+  mgr.on('session', fwd('session'));
+  mgr.on('removed', fwd('removed'));
+  mgr.on('reply', fwd('reply'));
+  mgr.on('notification', fwd('notification'));
+  mgr.permissionHandler = (s: Session, tool: string, input: any) => {
+    if (!peer) return Promise.resolve(undefined);
+    return peer.call<PermissionDecision | null>('permission', [s.id, tool, input], (opts.permissionTimeout + 5) * 1000)
+      .then((d) => d ?? undefined)
+      .catch(() => undefined);
+  };
+
+  connect();
+  return {
+    connected: () => !!peer && !peer.closed,
+    call: <T>(m: string, a: unknown[], t?: number) => peer ? peer.call<T>(m, a, t) : Promise.reject(new Error('not connected to the hub')),
+    close() { stopped = true; clearTimeout(retry); peer?.ws.close(); },
+  };
+}

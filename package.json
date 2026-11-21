@@ -1,0 +1,19 @@
+{
+  "name": "cchub",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "build": "tsc -b packages/core packages/daemon packages/cli && chmod +x packages/cli/dist/index.js",
+    "test": "vitest run",
+    "cchub": "node packages/cli/dist/index.js"
+  },
+  "devDependencies": {
+    "typescript": "^5.6.0",
+    "vitest": "^2.1.0",
+    "@types/node": "^22.0.0"
+  }
+}

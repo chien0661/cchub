@@ -1,0 +1,76 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import { paths } from './paths.js';
+import { readJson, writeJson } from './fsutil.js';
+
+export interface TelegramConfig {
+  token?: string;
+  /** Forum-enabled supergroup where each session gets a topic. */
+  chatId?: number;
+  /** Telegram user ids allowed to control sessions. */
+  allowedUsers: number[];
+  /** Seconds to wait for an Allow/Deny tap before falling back to the terminal prompt. */
+  permissionTimeout: number;
+}
+
+/** This machine accepts node connections (it runs the Telegram bot for all machines). */
+export interface HubServerConfig {
+  /** Address to listen on, e.g. the Tailscale IP. */
+  host: string;
+  port: number;
+  /** Allowed nodes: machine name -> sha256 of its token. */
+  machines: Record<string, { tokenHash: string; addedAt: string }>;
+}
+
+/** This machine is a node of a remote hub. */
+export interface LinkConfig {
+  url: string;
+  token: string;
+}
+
+export interface HubConfig {
+  /** Name of this machine in a multi-machine setup. */
+  machine: string;
+  port: number;
+  /** Bearer token for the daemon API and hook callbacks. */
+  token: string;
+  tmuxSocket: string;
+  /** Command used to start Claude in a session. */
+  claudeCommand: string;
+  telegram: TelegramConfig;
+  hub?: HubServerConfig;
+  link?: LinkConfig;
+}
+
+export const HUB_PORT = 47822;
+
+const DEFAULTS = (): HubConfig => ({
+  machine: os.hostname().split('.')[0].toLowerCase(),
+  port: 47821,
+  token: crypto.randomBytes(24).toString('hex'),
+  tmuxSocket: 'cchub',
+  claudeCommand: 'claude',
+  telegram: { allowedUsers: [], permissionTimeout: 300 },
+});
+
+/** Load config, creating it (mode 600) with a fresh token on first use. */
+export function loadConfig(): HubConfig {
+  const d = DEFAULTS();
+  const file = paths.config;
+  const exists = fs.existsSync(file);
+  const c = readJson<Partial<HubConfig>>(file, {});
+  const cfg: HubConfig = { ...d, ...c, telegram: { ...d.telegram, ...(c.telegram ?? {}) } };
+  if (!exists || !c.token) saveConfig(cfg);
+  return cfg;
+}
+
+export function saveConfig(cfg: HubConfig): void {
+  writeJson(paths.config, cfg);
+  fs.chmodSync(paths.config, 0o600);
+}
+
+export const hashToken = (t: string) => crypto.createHash('sha256').update(t).digest('hex');
+export const newMachineToken = () => crypto.randomBytes(32).toString('base64url');
+/** Machine names end up in session keys ("<machine>:<id>") and topic titles. */
+export const MACHINE_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;

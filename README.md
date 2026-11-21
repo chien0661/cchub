@@ -1,0 +1,196 @@
+# CCHub
+
+Quản lý nhiều dự án Claude Code từ một kho chung: skill, agent, hooks và MCP được cài một lần, mọi dự án dùng chung và cập nhật chung.
+
+Đã xong: kho chung và migrate (GĐ1), daemon + nhiều session tmux (GĐ2), Telegram (GĐ3).
+Sắp làm: app desktop (GĐ4).
+
+## Cách hoạt động
+
+```
+~/.cchub/
+  library/                     git repo = plugin marketplace "cchub" của Claude Code
+    .claude-plugin/marketplace.json
+    plugins/cw-core/           agents, task skills, scripts, templates (từ claude-workspace-template)
+    plugins/cw-memory/         claude-mem hooks + memory skills
+    plugins/cw-atlassian/      jira, confluence
+    shared/CLAUDE.base.md      rules chung, dự án import bằng @
+    shared/settings.base.json  permissions/env chung, merge vào settings của dự án
+    shared/docs/guide/         tài liệu tham khảo của template
+    mcp-servers/               MCP server dùng chung (build một lần)
+  projects.json                danh sách dự án
+  sources/                     clone các repo GitHub đã import
+  backups/                     .tgz + báo cáo của mỗi lần migrate
+```
+
+Mỗi dự án chỉ còn lại phần riêng của nó: `PROJECT.md`, `.mcp.json`, `.env`, `docs/tasks`, `docs/lessons-learned`, cộng với:
+- `CLAUDE.md`, có một khối `cchub:begin … cchub:end` import rules chung;
+- `.claude/settings.json`, có `extraKnownMarketplaces.cchub` và `enabledPlugins` (scope project).
+
+Claude Code chép plugin vào `~/.claude/plugins/cache/cchub/<plugin>/<version>`. Muốn dự án nhận bản mới thì version phải tăng, và CCHub tự tăng version khi nội dung thay đổi.
+
+## Cài đặt
+
+```bash
+cd ~/Workspace/ai-template/cchub
+npm install && npm run build
+ln -sf $PWD/packages/cli/dist/index.js ~/.local/bin/cchub   # lệnh `cchub` (không phụ thuộc phiên bản nvm)
+```
+
+## Lệnh
+
+```bash
+# Kho
+cchub lib import-template ~/Workspace/ai-template/claude-workspace-template   # chạy lại mỗi khi template thay đổi
+cchub lib add anthropics/skills/skills/pdf          # GitHub: owner/repo[/subdir][@ref] hoặc URL
+cchub lib add ~/some/folder                          # folder local: plugin, marketplace, folder skill, hoặc bundle .claude
+cchub lib ls
+cchub lib update                                     # pull upstream + bump plugin sửa tay + commit + cập nhật mọi dự án
+cchub lib log
+
+# Dự án
+cchub project add ~/Workspace/xyz -p cw-core,cw-memory
+cchub project plugins xyz cw-core,cw-atlassian
+cchub status                                         # version, drift, override, file cũ còn sót
+cchub update                                         # đưa mọi dự án lên version của kho
+
+# Migrate một bản copy claude-workspace
+cchub import ~/Workspace/personal/products/medizen --dry-run
+cchub import ~/Workspace/personal/products/medizen
+cchub import <dir> --keep test,complete-task         # giữ skill/agent đã sửa làm override
+```
+
+Sửa skill trực tiếp trong `~/.cchub/library/plugins/...` rồi chạy `cchub lib update`: CCHub tự tăng version, commit, và cập nhật mọi dự án.
+
+## Quy tắc migrate
+
+- Trước khi thay đổi gì cũng tạo backup `.tgz` (không kèm `node_modules`) và báo cáo `.md` trong `~/.cchub/backups/`.
+- File giống hệt template: xóa, vì giờ đã lấy từ plugin.
+- File khác template:
+  - Bản copy **cùng version** với template: giữ lại làm override trong `.claude/skills|agents` của dự án, có vá lại đường dẫn.
+  - Bản copy **cũ hơn**: thay bằng bản của kho, diff được ghi vào báo cáo. Dùng `--keep <tên>` hoặc `--keep-all-modified` để giữ lại.
+- Skill, script và MCP server không có trong template: giữ nguyên.
+- Hooks cũ trong `settings.json` (trỏ tới `.claude/hooks/`) được gỡ bỏ, vì plugin đã cung cấp.
+- Khôi phục: `tar xzf ~/.cchub/backups/<tên>-<thời gian>.tgz -C <thư mục cha>`.
+
+Lần đầu mở dự án bằng `claude`, cần chấp nhận hộp thoại trust thì plugin scope project mới được load.
+
+## Daemon và session (GĐ2)
+
+Daemon (`cchub daemon install` → systemd user service `cchub.service`, có linger) giữ một tmux server riêng (`tmux -L cchub`):
+- mỗi dự án là một tmux session, mỗi session Claude là một window `s-<id>`;
+- `claude` được chạy với `--settings ~/.cchub/bridge-settings.json`, file này khai báo hooks gọi `~/.cchub/bin/hook.mjs` để gửi sự kiện về daemon (`127.0.0.1:47821`, có token Bearer). Hooks này chỉ áp dụng cho session do CCHub mở.
+- Trạng thái lấy từ hooks: `starting → idle ⇄ working → waiting (hỏi quyền / trust folder) → exited`.
+
+```bash
+cchub daemon install | status | restart | uninstall
+cchub s new <project> [-w] [-t title] [-m "prompt đầu tiên"] [--mode default|auto|plan] [-a]
+cchub s ls
+cchub s send <id> "nội dung"       # gõ vào Claude (bracketed paste + Enter)
+cchub s screen <id> [-n 60]        # xem màn hình
+cchub s attach <id>                # vào terminal thật (thoát: Ctrl-b d)
+cchub s keys <id> Down Enter       # gửi phím tmux
+cchub s trust <id>                 # trả lời Yes cho "trust this folder"
+cchub s interrupt|resume|kill <id> [--remove-worktree]
+```
+`-w` tạo git worktree ở `~/.cchub/worktrees/<project>/<id>`, nhánh `cchub/<id>`. Chỉ dùng được khi folder dự án là git repo.
+
+## Telegram (GĐ3)
+
+Một bot, một supergroup có bật Topics, mỗi session một topic.
+
+1. Tạo bot với [@BotFather](https://t.me/BotFather) (`/newbot`), sau đó chạy `cchub telegram setup <token>`.
+2. Nhắn riêng cho bot `/whoami`, sau đó chạy `cchub telegram allow <id>`.
+3. Tạo group, bật **Topics**, thêm bot làm **admin** có quyền *Manage topics*, rồi gửi `/bind` trong group.
+
+Trong group:
+- General: `/projects`, `/sessions`, `/new <project> [wt] [mode=default]`.
+- Trong topic của một session: gõ chữ bình thường là gửi cho Claude. Các lệnh `/screen`, `/esc`, `/keys Down Enter`, `/trust`, `/resume`, `/kill`.
+- Câu trả lời cuối của Claude được gửi vào topic; trả lời dài được gửi thành file `.md`.
+- Khi Claude xin quyền chạy tool (hook `PermissionRequest`), bot gửi nút **Allow / Deny**. Không ai bấm trong `cchub telegram timeout` giây (mặc định 300) thì hộp thoại hiện ra trong terminal như bình thường.
+- Chỉ user trong allowlist mới điều khiển được bot. Token lưu ở `~/.cchub/config.json` (quyền 600).
+
+## Nhiều máy: hub + node
+
+Một máy làm **hub**: giữ bot Telegram và nhận kết nối từ các máy khác. Mỗi máy còn lại là một **node**: chạy Claude/tmux như bình thường và tự gọi ra hub qua WebSocket (đi qua Tailscale, không cần mở port trên router).
+
+```
+Telegram ── hub (zbook, 100.97.29.125:47822) ──ws── node "win" (WSL2)
+                    └── session của chính hub        └── session của node
+```
+
+- Topic của session trên node có tiền tố tên máy, ví dụ `[win] du-an · ...`.
+- `/machines` liệt kê các máy. `/new win:du-an` tạo session trên một máy cụ thể; nếu tên dự án chỉ có trên một máy thì `/new du-an` là đủ.
+- Duyệt quyền (Allow/Deny), ảnh/file, `/screen`, `/esc`... chạy y như với session cục bộ. Ảnh được hub tải về rồi chuyển sang node.
+- Node mất kết nối thì session trên node vẫn chạy, quyền hỏi ở terminal, và node tự kết nối lại (chờ từ 1s tăng dần tới 30s). Hub báo "went offline" nếu máy mất quá 60s.
+- Mỗi máy có token riêng; hub chỉ lưu sha256 của token. Thu hồi bằng `cchub hub remove-machine <name>`.
+
+Trên hub (làm một lần):
+
+```bash
+cchub hub init --name zbook          # nghe trên IP Tailscale (tailscale ip -4)
+cchub hub add-machine win            # in ra lệnh join kèm token, chỉ hiện một lần
+cchub hub machines                   # xem máy nào đang online
+```
+
+### Cài node trên Windows (WSL2)
+
+1. PowerShell (admin): `wsl --install -d Ubuntu`, khởi động lại máy.
+2. Trong Ubuntu, bật systemd: thêm vào `/etc/wsl.conf`
+   ```ini
+   [boot]
+   systemd=true
+   ```
+   rồi chạy `wsl --shutdown` trong PowerShell và mở lại Ubuntu.
+3. Cài các thứ cần thiết:
+   ```bash
+   sudo apt install -y tmux git build-essential
+   curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash - && sudo apt install -y nodejs
+   curl -fsSL https://claude.ai/install.sh | bash      # rồi chạy `claude` một lần để đăng nhập
+   curl -fsSL https://tailscale.com/install.sh | sh && sudo tailscale up
+   ```
+4. Copy repo cchub sang máy (git clone hoặc scp), sau đó:
+   ```bash
+   cd cchub && npm ci && npm run build && ln -sf "$PWD/packages/cli/dist/index.js" ~/.local/bin/cchub
+   cchub library clone git@github.com:<you>/cchub-library.git           # kho chung (xem mục dưới)
+   cchub project add ~/code/du-an -p cw-core
+   cchub node join ws://100.97.29.125:47822 win <token>                 # tự cài service systemd
+   ```
+5. Không cho WSL tự tắt: thêm vào `%UserProfile%\.wslconfig`
+   ```ini
+   [wsl2]
+   vmIdleTimeout=-1
+   ```
+   Đồng thời tắt sleep của Windows khi cắm điện, nếu muốn điều khiển từ xa lúc vắng mặt.
+
+Nên để code dự án trong ổ của WSL (`~/code/...`) thay vì `/mnt/c/...`, vì đọc file qua `/mnt/c` chậm hơn nhiều.
+
+### Đồng bộ kho chung giữa các máy
+
+Kho (`~/.cchub/library`) là một git repo. Chỉ cần gắn nó với một repo private (ví dụ trên GitHub) là các máy dùng chung được.
+
+```bash
+# máy đang có kho (hub), làm một lần
+cchub library remote git@github.com:<you>/cchub-library.git
+cchub library push
+
+# máy mới
+cchub library clone git@github.com:<you>/cchub-library.git
+
+# hằng ngày
+cchub library push      # sửa skill/agent xong: commit (tự tăng version) + push; các máy online tự pull
+cchub library pull      # kéo về + cài dependency + cập nhật mọi dự án trên máy này
+cchub library status    # còn gì chưa push/pull
+```
+
+- Trong file có đường dẫn tuyệt đối tới kho (agents, docs...). Git lưu chúng dưới dạng `@@CCHUB_LIBRARY@@`, và mỗi máy tự thay bằng đường dẫn của mình khi checkout, nhờ một git filter (`.gitattributes`). File trên ổ đĩa luôn là đường dẫn thật.
+- `node_modules` không được commit. `clone`/`pull` tự chạy `npm ci` cho plugin và MCP server.
+- Sau `push`, hub bảo mọi máy đang online `pull`. Nếu node là bên push thì hub cũng tự pull. Trên Telegram, `/libsync` kéo kho mới về mọi máy.
+- Hai máy cùng sửa một file thì `pull` dừng lại và báo xung đột, không tự gộp. Khi đó cần sửa tay trong `~/.cchub/library`.
+
+## Phát triển
+
+```bash
+npm run build && npm test
+CCHUB_HOME=/tmp/hub node packages/cli/dist/index.js ...   # dùng kho tạm để thử
+```
