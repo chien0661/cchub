@@ -149,9 +149,9 @@ cchub hub machines                   # xem máy nào đang online
    curl -fsSL https://claude.ai/install.sh | bash      # rồi chạy `claude` một lần để đăng nhập
    curl -fsSL https://tailscale.com/install.sh | sh && sudo tailscale up
    ```
-4. Copy repo cchub sang máy (git clone hoặc scp), sau đó:
+4. Cho WSL truy cập GitHub (`gh auth login` hoặc thêm SSH key), sau đó:
    ```bash
-   cd cchub && npm ci && npm run build && ln -sf "$PWD/packages/cli/dist/index.js" ~/.local/bin/cchub
+   git clone git@github.com:chien0661/cchub.git && cd cchub && npm ci && npm run build && ln -sf "$PWD/packages/cli/dist/index.js" ~/.local/bin/cchub
    cchub library clone git@github.com:<you>/cchub-library.git           # kho chung (xem mục dưới)
    cchub project add ~/code/du-an -p cw-core
    cchub node join ws://100.97.29.125:47822 win <token>                 # tự cài service systemd
