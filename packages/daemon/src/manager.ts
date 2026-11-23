@@ -12,7 +12,8 @@ export interface PermissionRequest {
   resolve: (d: PermissionDecision | undefined) => void;
 }
 
-export type PermissionDecision = { behavior: 'allow' } | { behavior: 'deny'; message?: string };
+/** updatedInput replaces the tool input, e.g. AskUserQuestion answered from Telegram ({ questions, answers }). */
+export type PermissionDecision = { behavior: 'allow'; updatedInput?: Record<string, unknown> } | { behavior: 'deny'; message?: string };
 
 /**
  * Remote approver (Telegram). Returns undefined to let Claude show its normal terminal prompt.
