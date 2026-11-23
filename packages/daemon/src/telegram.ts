@@ -3,6 +3,7 @@
  *  - text in a session topic  -> typed into that Claude session
  *  - Claude's final reply     -> posted in the topic
  *  - permission requests      -> Allow / Deny buttons (falls back to the terminal on timeout)
+ *  - AskUserQuestion          -> one message per question with a button per option (or a text reply)
  * Only users in config.telegram.allowedUsers are obeyed.
  * Sessions may live on this machine or on nodes connected to the hub (see nodes.ts).
  */
@@ -27,6 +28,24 @@ function loadState(localMachine: string): TgState {
   return st;
 }
 const saveState = (s: TgState) => writeJson(stateFile(), s);
+
+/** One question of an AskUserQuestion tool call. */
+export interface Question { question: string; header?: string; multiSelect?: boolean; options?: { label: string; description?: string }[] }
+interface QuestionState { key: string; options: string[]; multi: boolean; selected: Set<number>; messageId?: number; answer: (a: string | undefined) => void }
+
+export function questionText(q: Question, prefix = ''): string {
+  const opts = (q.options ?? []).map((o, j) => `${j + 1}. ${o.label}${o.description ? ` — ${o.description}` : ''}`).join('\n');
+  const hint = q.multiSelect ? 'Tap the options you want, then ✅ Done. Or reply with text for another answer.' : 'Tap an option, or reply with text for another answer.';
+  return `❓ ${prefix}${q.header ? `[${q.header}] ` : ''}${q.question}\n\n${opts}\n\n${hint}`.slice(0, 4000);
+}
+
+function questionKeyboard(id: string, st: QuestionState): InlineKeyboard {
+  const kb = new InlineKeyboard();
+  st.options.forEach((o, j) => kb.text(`${st.multi ? (st.selected.has(j) ? '☑ ' : '☐ ') : ''}${j + 1}. ${o}`.slice(0, 64), `q:${id}:${j}`).row());
+  if (st.multi) kb.text('✅ Done', `q:${id}:done`);
+  kb.text('↩ Terminal', `q:${id}:term`);
+  return kb;
+}
 
 const MAX = 3900;
 const ICON: Record<Session['status'], string> = { starting: '⏳', idle: '🟢', working: '🔵', waiting: '🟠', exited: '⚫' };
@@ -108,6 +127,9 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
   const state = loadState(fleet.localMachine);
   saveState(state);
   const pending = new Map<string, { key: string; resolve: (d: PermissionDecision | undefined) => void; messageId?: number; label: string }>();
+  /** Open AskUserQuestion questions; answer(undefined) hands the question back to the terminal. */
+  const questions = new Map<string, QuestionState>();
+  const waitingOnTelegram = (key: string) => [...pending.values(), ...questions.values()].some((p) => p.key === key);
 
   const allowed = (id?: number) => !!id && loadConfig().telegram.allowedUsers.includes(id);
   const chatId = () => loadConfig().telegram.chatId;
@@ -220,7 +242,7 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
       await sendToSession(s, `🟠 ${TRUST_MSG}.\n${s.cwd}`, { reply_markup: new InlineKeyboard().text('✅ Trust', `trust:${keyOf(s)}`).text('🛑 Kill', `kill:${keyOf(s)}`) });
     } else if (n.type === 'permission_prompt') {
       // handled by the PermissionRequest buttons unless nobody is waiting on them
-      if (![...pending.values()].some((p) => p.key === keyOf(s))) await sendToSession(s, `🟠 ${s.waitingFor ?? n.message}\nAnswer in the terminal or use /screen and /keys.`);
+      if (!waitingOnTelegram(keyOf(s))) await sendToSession(s, `🟠 ${s.waitingFor ?? n.message}\nAnswer in the terminal or use /screen and /keys.`);
     } else if (n.type === 'elicitation_dialog' || n.type === 'agent_needs_input') {
       await sendToSession(s, `🟠 ${n.message}\n/screen to see the question, reply with text or /keys.`);
     }
@@ -265,10 +287,55 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
   });
 
   // ---------- remote permission approvals ----------
-  fleet.permissionHandler = (s, tool, input) => new Promise<PermissionDecision | undefined>((resolve) => {
-    if (!chatId() || !state.topics[keyOf(s)]) return resolve(undefined);
+  fleet.permissionHandler = (s, tool, input) => {
+    if (!chatId() || !state.topics[keyOf(s)]) return Promise.resolve(undefined);
+    if (tool === 'AskUserQuestion' && Array.isArray(input?.questions) && input.questions.length) return askQuestions(s, input);
+    return askPermission(s, tool, input);
+  };
+
+  /** Ask each question in turn; all answered -> allow with { questions, answers }, else back to the terminal. */
+  async function askQuestions(s: FSession, input: any): Promise<PermissionDecision | undefined> {
+    const qs: Question[] = input.questions;
+    const deadline = Date.now() + loadConfig().telegram.permissionTimeout * 1000;
+    const answers: Record<string, string> = {};
+    for (const [i, q] of qs.entries()) {
+      const a = await askQuestion(s, q, qs.length > 1 ? `(${i + 1}/${qs.length}) ` : '', deadline);
+      if (a === undefined) return undefined;
+      answers[q.question] = a;
+    }
+    return { behavior: 'allow', updatedInput: { ...input, answers } };
+  }
+
+  function askQuestion(s: FSession, q: Question, prefix: string, deadline: number): Promise<string | undefined> {
+    return new Promise((resolve) => {
+      const id = crypto.randomBytes(4).toString('hex');
+      const text = questionText(q, prefix);
+      const finish = (a: string | undefined, note: string) => {
+        const st = questions.get(id);
+        if (!st) return;
+        questions.delete(id);
+        clearTimeout(timer);
+        resolve(a);
+        if (st.messageId) void safe('edit', () => bot.api.editMessageText(chatId()!, st.messageId!, `${text}\n\n${note}`));
+      };
+      const timer = setTimeout(() => finish(undefined, '⌛ No answer in time — asked in the terminal instead.'), Math.max(1000, deadline - Date.now()));
+      const st: QuestionState = {
+        key: keyOf(s),
+        options: (q.options ?? []).map((o) => String(o.label)),
+        multi: !!q.multiSelect,
+        selected: new Set(),
+        answer: (a) => finish(a, a === undefined ? '↩ Answer it in the terminal.' : `✅ ${a}`),
+      };
+      questions.set(id, st);
+      void sendToSession(s, text, { reply_markup: questionKeyboard(id, st) }).then((m) => { if (m && questions.get(id)) st.messageId = m.message_id; });
+    });
+  }
+
+  function askPermission(s: FSession, tool: string, input: any) { return new Promise<PermissionDecision | undefined>((resolve) => {
     const id = crypto.randomBytes(4).toString('hex');
-    const label = describeTool(tool, input);
+    const label = tool === 'ExitPlanMode' && typeof input?.plan === 'string'
+      ? `ExitPlanMode — approve this plan?\n\n${input.plan.length > 3500 ? input.plan.slice(0, 3500) + '…' : input.plan}`
+      : describeTool(tool, input);
     const timeoutSec = loadConfig().telegram.permissionTimeout;
     const timer = setTimeout(() => finish(undefined, `⌛ No answer in ${timeoutSec}s — asked in the terminal instead.`), timeoutSec * 1000);
     const finish = (d: PermissionDecision | undefined, note: string) => {
@@ -283,7 +350,7 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
     void sendToSession(s, `🔐 ${label}`, {
       reply_markup: new InlineKeyboard().text('✅ Allow', `perm:${id}:allow`).text('❌ Deny', `perm:${id}:deny`),
     }).then((m) => { const p = pending.get(id); if (p && m) p.messageId = m.message_id; });
-  });
+  }); }
 
   // ---------- inbound ----------
   bot.command('whoami', (ctx) => ctx.reply(`Your Telegram user id: ${ctx.from?.id}\nAdd it with: cchub telegram allow ${ctx.from?.id}`));
@@ -439,6 +506,25 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
         p.resolve(action === 'allow' ? { behavior: 'allow' } : { behavior: 'deny', message: 'Denied from Telegram' });
         return ctx.answerCallbackQuery({ text: action === 'allow' ? 'Allowed' : 'Denied' });
       }
+      if (kind === 'q') {
+        const st = questions.get(id);
+        if (!st) return ctx.answerCallbackQuery({ text: 'Already answered or expired' });
+        if (action === 'term') { st.answer(undefined); return ctx.answerCallbackQuery({ text: 'Answer it in the terminal' }); }
+        if (action === 'done') {
+          if (!st.selected.size) return ctx.answerCallbackQuery({ text: 'Pick at least one option' });
+          st.answer([...st.selected].sort((a, b) => a - b).map((j) => st.options[j]).join(', '));
+          return ctx.answerCallbackQuery({ text: 'Sent' });
+        }
+        const j = Number(action);
+        if (!Number.isInteger(j) || j < 0 || j >= st.options.length) return ctx.answerCallbackQuery();
+        if (st.multi) {
+          if (st.selected.has(j)) st.selected.delete(j); else st.selected.add(j);
+          await ctx.editMessageReplyMarkup({ reply_markup: questionKeyboard(id, st) });
+          return ctx.answerCallbackQuery();
+        }
+        st.answer(st.options[j]);
+        return ctx.answerCallbackQuery({ text: st.options[j].slice(0, 190) });
+      }
       if (kind === 'trust') { const { s, n } = target(); await n.trust(s.id); await ctx.editMessageReplyMarkup(); return ctx.answerCallbackQuery({ text: 'Trusted' }); }
       if (kind === 'kill') { const { s, n } = target(); await n.kill(s.id); return ctx.answerCallbackQuery({ text: 'Killed' }); }
       return ctx.answerCallbackQuery();
@@ -479,6 +565,9 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
     if (!node.online) return explainMissing(ctx);
     if (s.status === 'exited') return ctx.reply('Session has exited. /resume first.');
     if (s.waitingFor === TRUST_MSG) return ctx.reply('Claude is waiting for the folder-trust answer: /trust');
+    // a text reply while a question is open is a free-form ("Other") answer to it
+    const q = [...questions.values()].find((st) => st.key === keyOf(s));
+    if (q) { q.answer(ctx.message.text); await ctx.react('👀').catch(() => {}); return; }
     try {
       await node.send(s.id, ctx.message.text);
       await ctx.react('👀').catch(() => {});

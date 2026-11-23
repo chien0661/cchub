@@ -4,7 +4,7 @@ import path from 'node:path';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { loadConfig, saveSessions, type Session } from '@cchub/core';
 import { SessionManager, describeTool } from './manager.js';
-import { chunk, progressFromScreen } from './telegram.js';
+import { chunk, progressFromScreen, questionText } from './telegram.js';
 import { createServer } from './server.js';
 
 function fakeSession(id: string, patch: Partial<Session> = {}): Session {
@@ -67,6 +67,22 @@ describe('SessionManager.hook', () => {
     // the later generic notification must not overwrite the detailed text
     await m.hook('Notification', 'cc3', { notification_type: 'permission_prompt', message: 'Claude needs your permission' });
     expect(m.get('cc3').waitingFor).toBe('Write: /a/b.txt');
+  });
+
+  it('passes AskUserQuestion answers back as updatedInput', async () => {
+    const m = manager([fakeSession('dd4')]);
+    const input = { questions: [{ question: 'Which DB?', header: 'DB', multiSelect: false, options: [{ label: 'Postgres' }, { label: 'MySQL' }] }] };
+    m.permissionHandler = async (_s, tool, inp) => (tool === 'AskUserQuestion' ? { behavior: 'allow', updatedInput: { ...inp, answers: { 'Which DB?': 'Postgres' } } } : undefined);
+    const out: any = await m.hook('PermissionRequest', 'dd4', { tool_name: 'AskUserQuestion', tool_input: input });
+    expect(out.hookSpecificOutput.decision).toEqual({ behavior: 'allow', updatedInput: { ...input, answers: { 'Which DB?': 'Postgres' } } });
+  });
+});
+
+describe('questionText', () => {
+  it('lists the question with numbered options and a hint', () => {
+    const t = questionText({ question: 'Pick one?', header: 'Mode', options: [{ label: 'A', description: 'first' }, { label: 'B' }] }, '(1/2) ');
+    expect(t).toBe('❓ (1/2) [Mode] Pick one?\n\n1. A — first\n2. B\n\nTap an option, or reply with text for another answer.');
+    expect(questionText({ question: 'Many?', multiSelect: true, options: [{ label: 'x' }] })).toContain('then ✅ Done');
   });
 });
 
