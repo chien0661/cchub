@@ -357,3 +357,16 @@ describe('usage', () => {
     expect(formatUsage({ limits: [], error: 'boom', fetchedAt: '' })).toContain('❌ boom');
   });
 });
+
+describe('bot command list', () => {
+  it('follows Telegram rules and covers every documented command', async () => {
+    const { BOT_COMMANDS, HELP } = await import('./telegram.js');
+    for (const c of BOT_COMMANDS) {
+      expect(c.command).toMatch(/^[a-z0-9_]{1,32}$/);
+      expect(c.description.length).toBeGreaterThan(0);
+      expect(c.description.length).toBeLessThanOrEqual(256);
+    }
+    const listed = new Set(BOT_COMMANDS.map((c) => c.command));
+    for (const m of HELP.matchAll(/(?:^|\s)\/([a-z]+)/gm)) expect(listed.has(m[1])).toBe(true);
+  });
+});
