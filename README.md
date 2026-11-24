@@ -80,6 +80,9 @@ Lần đầu mở dự án bằng `claude`, cần chấp nhận hộp thoại tr
 Daemon (`cchub daemon install` → systemd user service `cchub.service`, có linger) giữ một tmux server riêng (`tmux -L cchub`):
 - mỗi dự án là một tmux session, mỗi session Claude là một window `s-<id>`;
 - `claude` được chạy với `--settings ~/.cchub/bridge-settings.json`, file này khai báo hooks gọi `~/.cchub/bin/hook.mjs` để gửi sự kiện về daemon (`127.0.0.1:47821`, có token Bearer). Hooks này chỉ áp dụng cho session do CCHub mở.
+- Token và port của daemon được đọc từ `~/.cchub/config.json` (quyền 600), không truyền qua biến môi trường. Biến môi trường của session, gồm cả `.env` của dự án, đi qua một file tạm quyền 600, được nạp rồi xoá ngay, nên không hiện trong `ps`.
+- tmux server chạy trong một systemd scope riêng (`cchub-tmux-*`), không nằm trong cgroup của `cchub.service`: daemon stop/crash/OOM không kéo theo session. Áp dụng khi tmux server được tạo mới.
+- Daemon restart đúng lúc Claude đang chờ Allow/Deny: hook tự gửi lại yêu cầu khi daemon lên lại, nút Allow/Deny mới hiện trên Telegram.
 - Trạng thái lấy từ hooks: `starting → idle ⇄ working → waiting (hỏi quyền / trust folder) → exited`.
 
 ```bash
@@ -111,6 +114,9 @@ Trong group:
 - Câu trả lời cuối của Claude được gửi vào topic; trả lời dài được gửi thành file `.md`.
 - Khi Claude xin quyền chạy tool (hook `PermissionRequest`), bot gửi nút **Allow / Deny**. Không ai bấm trong `cchub telegram timeout` giây (mặc định 300) thì hộp thoại hiện ra trong terminal như bình thường.
 - `/get <đường dẫn> [doc]` trong topic: bot gửi file từ máy chạy session (đường dẫn tương đối tính từ folder của session). Ảnh/video hiện trực tiếp; thêm `doc` để nhận file gốc.
+- Câu trả lời của Claude được đổi từ Markdown sang định dạng của Telegram: in đậm, khối code, link, bảng căn cột. Nếu Telegram không nhận định dạng thì gửi lại dạng chữ thường.
+- Khi Claude dừng ở một hộp thoại trong terminal (xin quyền, câu hỏi, tin nhắn từ session khác chờ duyệt...), bot gửi thông báo kèm nút Screen / Enter / Esc / ↑ ↓ / 1 2 3 để trả lời từ điện thoại.
+- Cảnh báo usage: khi một hạn mức vượt 80% hoặc 95% bot nhắn vào General, và báo lại khi đã reset. Đổi mức: `cchub telegram usage-alerts 70,90`, tắt: `cchub telegram usage-alerts off`.
 - Chỉ user trong allowlist mới điều khiển được bot. Token lưu ở `~/.cchub/config.json` (quyền 600).
 
 ### Claude chủ động gửi ảnh, video, kết quả test

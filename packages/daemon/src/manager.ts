@@ -292,11 +292,13 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
       }
       case 'Notification': {
         const type: string | undefined = body.notification_type;
-        if (type === 'permission_prompt' || type === 'elicitation_dialog' || type === 'agent_needs_input') {
+        console.log(new Date().toISOString(), `notification ${s.id} ${type ?? '-'}: ${String(body.message ?? '').slice(0, 160)}`);
+        if (type === 'idle_prompt') {
+          // nothing pending any more: drop a stale "waiting for …"
+          this.update(s, { status: 'idle', waitingFor: undefined });
+        } else if (type !== 'auth_success' && needsUser(type, body.message)) {
           // keep the detailed text from PermissionRequest (e.g. "Bash: rm -rf x") over the generic notice
           this.update(s, { status: 'waiting', waitingFor: s.status === 'waiting' && s.waitingFor ? s.waitingFor : body.message });
-        } else if (type === 'idle_prompt') {
-          this.update(s, { status: 'idle' });
         }
         this.emit('notification', s, { type, message: body.message ?? '' });
         break;
@@ -321,6 +323,13 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
     }
     return {};
   }
+}
+
+/** Notifications that mean Claude is blocked on the user (known types, or new ones that say so). */
+export function needsUser(type: string | undefined, message: unknown): boolean {
+  if (type === 'permission_prompt' || type === 'elicitation_dialog' || type === 'agent_needs_input') return true;
+  if (type === 'idle_prompt' || type === 'auth_success') return false;
+  return /approv|permission|needs your|input needed|waiting for (your )?(input|answer)/i.test(String(message ?? ''));
 }
 
 export const TRUST_MSG = 'Claude asks whether to trust this folder';

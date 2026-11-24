@@ -13,9 +13,10 @@ import https from 'node:https';
 import path from 'node:path';
 import { Bot, InlineKeyboard, InputFile, type CommandContext, type Context } from 'grammy';
 import { ipv4Agent, loadConfig, paths, readJson, saveConfig, writeJson, type HubConfig, type Session } from '@cchub/core';
-import { describeTool, TRUST_MSG, type PermissionDecision } from './manager.js';
+import { describeTool, needsUser, TRUST_MSG, type PermissionDecision } from './manager.js';
 import { keyOf, splitKey, type Fleet, type FSession, type NodeApi, type ProjectInfo } from './nodes.js';
-import { formatUsage, type PlanUsage } from './usage.js';
+import { chunkMarkdown, mdToTelegramHtml } from './tgformat.js';
+import { formatAlert, formatUsage, usageAlerts, type PlanUsage } from './usage.js';
 import { MAX_CAPTION, planDelivery, type DeliveryResult, type OutFile, type OutKind, type OutMessage } from './outbox.js';
 
 type Log = (...a: unknown[]) => void;
@@ -188,9 +189,12 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
       await safe('document', () => bot.api.sendDocument(chat, new InputFile(Buffer.from(text), `reply-${s.id}.md`), { message_thread_id: thread, caption: `${prefix}(long reply attached)` }));
       return;
     }
-    const parts = chunk(text);
+    // Markdown -> Telegram HTML; if Telegram rejects the HTML, the same part goes out as plain text
+    const parts = chunkMarkdown(text, MAX);
     for (let i = 0; i < parts.length; i++) {
-      await sendToSession(s, (i === 0 ? prefix : '') + parts[i], extra);
+      const head = i === 0 ? prefix : '';
+      const ok = await sendToSession(s, head + mdToTelegramHtml(parts[i]), { ...extra, parse_mode: 'HTML', link_preview_options: { is_disabled: true } });
+      if (!ok) await sendToSession(s, head + parts[i], extra);
     }
   }
 
@@ -267,16 +271,25 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
     if (p?.messageId && chat) void safe('delete progress', () => bot.api.deleteMessage(chat, p.messageId!));
     void postLong(s, text, '🤖 ');
   });
+  /** Buttons to answer a terminal dialog from the phone (same callbacks as /menu). */
+  const dialogKeys = () => new InlineKeyboard()
+    .text('🖥 Screen', 'm:screen').text('↵ Enter', 'k:Enter').text('⎋ Esc', 'k:Escape').row()
+    .text('↑', 'k:Up').text('↓', 'k:Down').text('1', 'k:1').text('2', 'k:2').text('3', 'k:3');
+  const lastNotice = new Map<string, { text: string; at: number }>();
   fleet.on('notification', async (s, n) => {
     if (n.type === 'trust_prompt') {
       await ensureTopic(s);
       await sendToSession(s, `🟠 ${TRUST_MSG}.\n${s.cwd}`, { reply_markup: new InlineKeyboard().text('✅ Trust', `trust:${keyOf(s)}`).text('🛑 Kill', `kill:${keyOf(s)}`) });
-    } else if (n.type === 'permission_prompt') {
-      // handled by the PermissionRequest buttons unless nobody is waiting on them
-      if (!waitingOnTelegram(keyOf(s))) await sendToSession(s, `🟠 ${s.waitingFor ?? n.message}\nAnswer in the terminal or use /screen and /keys.`);
-    } else if (n.type === 'elicitation_dialog' || n.type === 'agent_needs_input') {
-      await sendToSession(s, `🟠 ${n.message}\n/screen to see the question, reply with text or /keys.`);
+      return;
     }
+    if (!needsUser(n.type, n.message)) return;
+    // handled by the PermissionRequest / question buttons while they are open
+    if (n.type === 'permission_prompt' && waitingOnTelegram(keyOf(s))) return;
+    const text = n.type === 'permission_prompt' ? (s.waitingFor ?? n.message) : n.message;
+    const prev = lastNotice.get(keyOf(s));
+    if (prev && prev.text === text && Date.now() - prev.at < 10 * 60_000) return; // same dialog, already told
+    lastNotice.set(keyOf(s), { text, at: Date.now() });
+    await sendToSession(s, `🟠 ${text}\nClaude is waiting on a dialog in the terminal. Look with Screen, answer with the keys below, or type a reply.`, { reply_markup: dialogKeys() });
   });
   async function closeTopic(key: string) {
     const chat = chatId();
@@ -575,6 +588,27 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
     await n.keys(s.id, keys);
     return ctx.reply(`⌨ ${keys.join(' ')}`);
   }));
+  // ---------- usage alerts in General (state survives restarts, so nothing is announced twice) ----------
+  const alertsFile = path.join(paths.home, 'usage-alerts.json');
+  const alertState = readJson<Record<string, number>>(alertsFile, {});
+  async function usageAlertTick() {
+    const chat = chatId();
+    const thresholds = loadConfig().telegram.usageAlerts ?? [80, 95];
+    if (!chat || !thresholds.length) return;
+    for (const n of nodes().filter((x) => x.online)) {
+      let u: PlanUsage;
+      try { u = await n.usage(); } catch { continue; }
+      if (u.error) continue;
+      for (const a of usageAlerts(n.machine, u.limits, thresholds, alertState)) {
+        await safe('usage alert', () => bot.api.sendMessage(chat, formatAlert(a, multi()), { disable_notification: a.kind === 'reset' }));
+      }
+    }
+    writeJson(alertsFile, alertState);
+  }
+  const usageTimer = setInterval(() => void usageAlertTick().catch((e) => log('usage alerts:', e.message)), 10 * 60_000);
+  usageTimer.unref();
+  setTimeout(() => void usageAlertTick().catch(() => {}), 60_000).unref();
+
   cmd('usage', async (ctx) => {
     const list = nodes().filter((n) => n.online);
     const results = await Promise.all(list.map(async (n): Promise<PlanUsage> => {

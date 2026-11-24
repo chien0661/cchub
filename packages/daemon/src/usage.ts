@@ -107,6 +107,36 @@ function clock(iso: string): string {
   return `${p(d.getHours())}:${p(d.getMinutes())} ${p(d.getDate())}/${p(d.getMonth() + 1)}`;
 }
 
+export interface UsageAlert { machine: string; label: string; percent: number; threshold: number; resetsAt?: string; kind: 'up' | 'reset' }
+
+/**
+ * Compare fresh limits with what was announced before (state: "<machine>|<label>" -> highest
+ * threshold announced, mutated). New alerts when a higher threshold is crossed; a "reset" when a
+ * limit that was alerted drops back under the lowest threshold.
+ */
+export function usageAlerts(machine: string, limits: UsageLimit[], thresholds: number[], state: Record<string, number>): UsageAlert[] {
+  const ts = [...thresholds].sort((a, b) => a - b);
+  if (!ts.length) return [];
+  const out: UsageAlert[] = [];
+  for (const l of limits) {
+    const key = `${machine}|${l.label}`;
+    const prev = state[key] ?? 0;
+    const hit = ts.filter((t) => l.percent >= t).pop() ?? 0;
+    if (hit > prev) out.push({ machine, label: l.label, percent: l.percent, threshold: hit, resetsAt: l.resetsAt, kind: 'up' });
+    else if (prev > 0 && l.percent < ts[0]) out.push({ machine, label: l.label, percent: l.percent, threshold: 0, resetsAt: l.resetsAt, kind: 'reset' });
+    state[key] = hit > prev || l.percent < ts[0] ? hit : prev;
+  }
+  return out;
+}
+
+export function formatAlert(a: UsageAlert, showMachine: boolean, now = Date.now()): string {
+  const where = showMachine ? ` (${a.machine})` : '';
+  if (a.kind === 'reset') return `🟢 ${a.label}${where} has reset: ${Math.round(a.percent)}% used.`;
+  const icon = a.threshold >= 95 ? '🔴' : '🟠';
+  const reset = a.resetsAt ? ` Resets in ${untilText(a.resetsAt, now)} (${clock(a.resetsAt)}).` : '';
+  return `${icon} ${a.label}${where} at ${Math.round(a.percent)}% of the plan limit.${reset}`;
+}
+
 export function formatUsage(u: PlanUsage, now = Date.now()): string {
   const head = `📊 ${u.machine ? `${u.machine}` : 'Claude usage'}${u.plan ? ` — ${u.plan}` : ''}`;
   if (u.error) return `${head}\n❌ ${u.error}`;
