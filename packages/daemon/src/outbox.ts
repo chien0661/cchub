@@ -70,13 +70,11 @@ export function planDelivery(files: OutFile[]): OutFile[][] {
   return batches;
 }
 
-let ffmpegPath: string | null | undefined;
+/** Only a hit is cached: installing ffmpeg later works without restarting the daemon. */
+let ffmpegFound = false;
 function ffmpeg(): string | null {
-  if (ffmpegPath === undefined) {
-    const r = spawnSync('ffmpeg', ['-version'], { stdio: 'ignore' });
-    ffmpegPath = r.status === 0 ? 'ffmpeg' : null;
-  }
-  return ffmpegPath;
+  if (!ffmpegFound) ffmpegFound = spawnSync('ffmpeg', ['-version'], { stdio: 'ignore' }).status === 0;
+  return ffmpegFound ? 'ffmpeg' : null;
 }
 
 /** Telegram plays MP4 (H.264) inline; other containers are converted when ffmpeg is available. */
