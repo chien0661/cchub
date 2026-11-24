@@ -10,6 +10,7 @@ import { listProjects, paths, type ExternalSession, type NewSessionOptions, type
 import type { AdoptOptions, PermissionDecision, SessionManager } from './manager.js';
 import type { Peer } from './rpc.js';
 import { runLibraryPull, type PullSummary } from './libsync.js';
+import { planUsage, type PlanUsage } from './usage.js';
 import { prepareFiles, type DeliveryResult, type OutFile, type OutMessage } from './outbox.js';
 
 export type FSession = Session & { machine: string };
@@ -46,10 +47,12 @@ export interface NodeApi {
   externals(): Promise<ExternalSession[]>;
   /** Move a terminal session into CCHub (see SessionManager.adopt). */
   adopt(ref: string | undefined, opts?: AdoptOptions): Promise<Session>;
+  /** Claude plan usage of the account logged in on that machine. */
+  usage(): Promise<PlanUsage>;
 }
 
 /** Methods a hub may invoke on a node over the link. */
-export const NODE_METHODS = ['projects', 'create', 'send', 'keys', 'interrupt', 'screen', 'kill', 'resume', 'trust', 'upload', 'libraryPull', 'fetchFile', 'externals', 'adopt'] as const;
+export const NODE_METHODS = ['projects', 'create', 'send', 'keys', 'interrupt', 'screen', 'kill', 'resume', 'trust', 'upload', 'libraryPull', 'fetchFile', 'externals', 'adopt', 'usage'] as const;
 
 export function saveUpload(sessionId: string, name: string, data: Buffer): string {
   const dir = path.join(paths.home, 'uploads', sessionId.replace(/[^\w-]/g, '_'));
@@ -85,6 +88,7 @@ export class LocalNode implements NodeApi {
   }
   async externals() { return this.mgr.externals(); }
   adopt(ref: string | undefined, opts: AdoptOptions = {}) { return this.mgr.adopt(ref, { ...opts, whenIdle: false }) as Promise<Session>; }
+  usage() { return planUsage(); }
 }
 
 export class RemoteNode implements NodeApi {
@@ -118,6 +122,7 @@ export class RemoteNode implements NodeApi {
   }
   externals() { return this.call<ExternalSession[]>('externals', []); }
   adopt(ref: string | undefined, opts: AdoptOptions = {}) { return this.call<Session>('adopt', [ref, opts], 60_000); }
+  usage() { return this.call<PlanUsage>('usage', [], 30_000); }
 }
 
 export interface FleetEvents {
