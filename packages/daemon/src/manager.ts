@@ -36,6 +36,10 @@ export interface AdoptOptions {
   /** Folder to look in when no ref is given; also used to resume a conversation id that is no longer running. */
   cwd?: string;
   title?: string;
+  /** Name shown for the session (tmux session, Telegram topic) instead of the folder's project. */
+  project?: string;
+  /** Wait (in the background) until that Claude has been idle for a few seconds, then take over. */
+  whenIdle?: boolean;
 }
 
 export interface ManagerEvents {
@@ -112,7 +116,9 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
    * ref: pid or conversation id (prefix). Without ref: the session running in opts.cwd, or the
    * most recent conversation there (claude --continue).
    */
-  async adopt(ref: string | undefined, opts: AdoptOptions = {}): Promise<Session> {
+  async adopt(ref: string | undefined, opts: AdoptOptions & { whenIdle: true }): Promise<{ scheduled: true; pid: number }>;
+  async adopt(ref: string | undefined, opts?: AdoptOptions): Promise<Session>;
+  async adopt(ref: string | undefined, opts: AdoptOptions = {}): Promise<Session | { scheduled: true; pid: number }> {
     const ext = this.externals();
     let target: ExternalSession | undefined;
     let resume: string | undefined;
@@ -129,6 +135,10 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
       if (here.length > 1) throw new HttpError(409, `${here.length} Claude sessions run in ${cwd}: pick one by pid (${here.map((e) => e.pid).join(', ')})`);
       target = here[0];
     }
+    if (target && opts.whenIdle) {
+      void this.adoptWhenIdle(target, opts);
+      return { scheduled: true, pid: target.pid };
+    }
     if (target) {
       if (!opts.kill) throw new HttpError(409, `still running in a terminal (pid ${target.pid}, ${target.status ?? 'unknown'}). Exit it there, or take over with kill`);
       if (target.status === 'busy' && !opts.force) throw new HttpError(409, `Claude (pid ${target.pid}) is in the middle of a turn; wait until it is idle, or force (the current turn is lost)`);
@@ -139,7 +149,7 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
     if (!cwd || !isDir(cwd)) throw new HttpError(400, `folder missing: ${cwd}`);
     const already = resume && this.list().find((s) => s.claudeSessionId === resume && s.status !== 'exited');
     if (already) throw new HttpError(409, `conversation already runs as CCHub session ${already.id}`);
-    const proj = projectForDir(cwd);
+    const proj = opts.project ? { name: opts.project } : projectForDir(cwd);
     const s = launchSession(this.cfg, this.tmux, proj.name, {
       cwd,
       ...(resume ? { resume } : { continueLast: true }),
@@ -150,6 +160,29 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
     this.persist();
     this.emit('session', s);
     return s;
+  }
+
+  /** Used to take over the very session that asked for it, once its turn is over. */
+  private async adoptWhenIdle(t: ExternalSession, opts: AdoptOptions): Promise<void> {
+    const log = (m: string) => console.log(new Date().toISOString(), `adopt ${t.pid}:`, m);
+    const rest = { ...opts, whenIdle: false, kill: true };
+    const end = Date.now() + 60 * 60_000;
+    let idleSince = 0;
+    log('waiting until idle');
+    try {
+      while (Date.now() < end) {
+        const cur = this.externals().find((e) => e.pid === t.pid);
+        if (!cur) { await this.adopt(t.sessionId, { ...rest, cwd: t.cwd }); log('process ended; conversation resumed'); return; }
+        if (cur.status === 'idle') {
+          idleSince ||= Date.now();
+          if (Date.now() - idleSince >= 5000) { const s = await this.adopt(String(t.pid), rest); log(`taken over as ${s.id}`); return; }
+        } else idleSince = 0;
+        await new Promise((r) => setTimeout(r, 1000));
+      }
+      log('gave up: never idle within an hour');
+    } catch (e: any) {
+      log(`failed: ${e.message}`);
+    }
   }
 
   /** Send files and/or a note from the session to the user. Relative paths are from the session cwd. */

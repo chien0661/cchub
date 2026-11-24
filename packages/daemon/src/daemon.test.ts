@@ -286,7 +286,7 @@ describe('adopting terminal sessions', () => {
       .toEqual(['--permission-mode', 'bypassPermissions', '--model', 'opus', '--dangerously-skip-permissions']);
   });
 
-  it('finds a terminal Claude, stops it and resumes the conversation in tmux', async () => {
+  it('finds a terminal Claude, stops it and resumes the conversation in tmux', { timeout: 30_000 }, async () => {
     const { spawn, spawnSync } = await import('node:child_process');
     const conf = fs.mkdtempSync(path.join(os.tmpdir(), 'cchub-claude-'));
     const work = fs.mkdtempSync(path.join(os.tmpdir(), 'cchub-work-'));
@@ -319,6 +319,18 @@ describe('adopting terminal sessions', () => {
       expect(cmd).toContain(`s-${s.id}`);
       // the conversation is now owned by CCHub: no longer listed as external
       expect(m.externals()).toEqual([]);
+
+      // a background job adopting itself: waits until its turn is over
+      const bg = spawn(process.execPath, [bin], { stdio: 'ignore' });
+      fs.writeFileSync(path.join(conf, 'sessions', `${bg.pid}.json`), JSON.stringify({ pid: bg.pid, sessionId: 'conv-bg', cwd: work, status: 'busy', kind: 'bg', name: 'job' }));
+      const r = await m.adopt(String(bg.pid), { whenIdle: true, project: 'cchub' });
+      expect(r).toEqual({ scheduled: true, pid: bg.pid });
+      await new Promise((res) => setTimeout(res, 1500));
+      expect(m.list().some((x) => x.claudeSessionId === 'conv-bg')).toBe(false); // still busy
+      fs.writeFileSync(path.join(conf, 'sessions', `${bg.pid}.json`), JSON.stringify({ pid: bg.pid, sessionId: 'conv-bg', cwd: work, status: 'idle', kind: 'bg', name: 'job' }));
+      for (let i = 0; i < 100 && !m.list().some((x) => x.claudeSessionId === 'conv-bg'); i++) await new Promise((res) => setTimeout(res, 100));
+      expect(m.list().find((x) => x.claudeSessionId === 'conv-bg')).toMatchObject({ project: 'cchub', cwd: work });
+      expect(bg.exitCode !== null || bg.signalCode !== null).toBe(true);
     } finally {
       child.kill('SIGKILL');
       delete process.env.CLAUDE_CONFIG_DIR;

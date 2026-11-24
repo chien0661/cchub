@@ -59,7 +59,7 @@ export function createServer(cfg: HubConfig, mgr: SessionManager, extra: Route[]
       return mgr.create(b.project, { title: b.title, worktree: !!b.worktree, claudeArgs: b.claudeArgs, cwd: b.cwd });
     }),
     route('GET', '/api/external', () => mgr.externals()),
-    route('POST', '/api/adopt', (_r, b) => mgr.adopt(b.ref ? String(b.ref) : undefined, { kill: !!b.kill, force: !!b.force, cwd: b.cwd, title: b.title })),
+    route('POST', '/api/adopt', (_r, b) => mgr.adopt(b.ref ? String(b.ref) : undefined, { kill: !!b.kill, force: !!b.force, cwd: b.cwd, title: b.title, project: b.project, whenIdle: !!b.whenIdle })),
     route('GET', '/api/sessions/:id', (_r, _b, p) => mgr.get(p.id)),
     route('GET', '/api/sessions/:id/screen', (_r, _b, p, u) => ({ text: mgr.screen(p.id, Number(u.searchParams.get('lines') ?? 60)) })),
     route('POST', '/api/sessions/:id/send', (_r, b, p) => {

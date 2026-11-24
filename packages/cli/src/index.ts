@@ -356,15 +356,24 @@ program.command('adopt [ref]')
   .option('-k, --kill', 'stop the terminal process without asking')
   .option('-f, --force', 'take over even while Claude is in the middle of a turn')
   .option('-t, --title <title>')
+  .option('-p, --project <name>', 'name for the session (tmux, Telegram topic) instead of the folder\'s project')
+  .option('--when-idle', 'take over in the background once that Claude finishes its turn (e.g. a session adopting itself)')
   .option('--no-attach', 'do not attach this terminal afterwards')
   .action(act(async (ref: string | undefined, o: any) => {
     if (o.list) {
       const list = await d.api<hub.ExternalSession[]>('GET', '/api/external');
       if (!list.length) return console.log('no Claude sessions outside CCHub');
-      for (const e of list) console.log(`${String(e.pid).padEnd(8)} ${(e.status ?? '?').padEnd(8)} ${e.sessionId.slice(0, 8)}  ${e.cwd}${e.args.length ? c.dim('  ' + e.args.join(' ')) : ''}`);
+      for (const e of list) console.log(`${String(e.pid).padEnd(8)} ${(e.status ?? '?').padEnd(8)} ${(e.kind ?? '').padEnd(11)} ${e.sessionId.slice(0, 8)}  ${e.cwd}${e.args.length ? c.dim('  ' + e.args.join(' ')) : ''}`);
       return;
     }
-    const body = { ref, cwd: process.cwd(), kill: !!o.kill, force: !!o.force, title: o.title };
+    const body = { ref, cwd: process.cwd(), kill: !!o.kill, force: !!o.force, title: o.title, project: o.project, whenIdle: !!o.whenIdle };
+    if (o.whenIdle) {
+      if (!ref) throw new Error('--when-idle needs a pid or session id');
+      const r = await d.api('POST', '/api/adopt', body);
+      if (r.scheduled) return console.log(`scheduled: pid ${r.pid} is taken over once it has been idle for 5s (see journalctl --user -u cchub)`);
+      printSession(r);
+      return;
+    }
     let s: hub.Session;
     try {
       s = await d.api<hub.Session>('POST', '/api/adopt', body);
