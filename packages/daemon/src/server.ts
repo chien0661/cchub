@@ -2,6 +2,7 @@ import http from 'node:http';
 import crypto from 'node:crypto';
 import { listProjects, projectStatus, type HubConfig } from '@cchub/core';
 import { HttpError, type SessionManager } from './manager.js';
+import { planUsage } from './usage.js';
 
 type Handler = (req: http.IncomingMessage, body: any, params: Record<string, string>, url: URL) => Promise<unknown> | unknown;
 interface Route { method: string; re: RegExp; keys: string[]; handler: Handler }
@@ -58,6 +59,7 @@ export function createServer(cfg: HubConfig, mgr: SessionManager, extra: Route[]
       if (!b.project && !b.cwd) throw new HttpError(400, 'project or cwd is required');
       return mgr.create(b.project, { title: b.title, worktree: !!b.worktree, claudeArgs: b.claudeArgs, cwd: b.cwd });
     }),
+    route('GET', '/api/usage', (_r, _b, _p, u) => planUsage(u.searchParams.get('fresh') ? 0 : 60_000)),
     route('GET', '/api/external', () => mgr.externals()),
     route('POST', '/api/adopt', (_r, b) => mgr.adopt(b.ref ? String(b.ref) : undefined, { kill: !!b.kill, force: !!b.force, cwd: b.cwd, title: b.title, project: b.project, whenIdle: !!b.whenIdle })),
     route('GET', '/api/sessions/:id', (_r, _b, p) => mgr.get(p.id)),

@@ -388,6 +388,12 @@ program.command('adopt [ref]')
     if (o.attach) d.tmuxAttach(s);
   }));
 
+program.command('usage').description('Claude plan usage on this machine (same numbers as /usage in Claude)').action(act(async () => {
+  const { formatUsage } = await import('@cchub/daemon/dist/usage.js' as any).catch(() => ({ formatUsage: null as any }));
+  const u = await d.api('GET', '/api/usage?fresh=1');
+  console.log(formatUsage ? formatUsage(u) : JSON.stringify(u, null, 2));
+}));
+
 program.command('claude [args...]').alias('cc')
   .description('Start Claude in this folder as a CCHub session (Telegram + tmux) and attach. Extra args go to claude, after --')
   .option('-t, --title <title>')

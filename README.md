@@ -105,6 +105,7 @@ Một bot, một supergroup có bật Topics, mỗi session một topic.
 
 Trong group:
 - General: `/projects`, `/sessions`, `/new <project> [wt] [mode=default]`.
+- `/usage` (gõ ở đâu cũng được): mức dùng gói Claude của từng máy, gồm phiên 5h, tuần và theo model, kèm giờ reset. Số liệu giống `/usage` trong Claude, lấy bằng token đăng nhập sẵn có trên máy (chỉ đọc, không refresh). Ở terminal: `cchub usage`.
 - Trong topic của một session: gõ chữ bình thường là gửi cho Claude. Các lệnh `/screen`, `/esc`, `/keys Down Enter`, `/trust`, `/resume`, `/kill`.
 - Câu trả lời cuối của Claude được gửi vào topic; trả lời dài được gửi thành file `.md`.
 - Khi Claude xin quyền chạy tool (hook `PermissionRequest`), bot gửi nút **Allow / Deny**. Không ai bấm trong `cchub telegram timeout` giây (mặc định 300) thì hộp thoại hiện ra trong terminal như bình thường.

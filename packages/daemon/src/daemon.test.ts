@@ -338,3 +338,22 @@ describe('adopting terminal sessions', () => {
     }
   });
 });
+
+describe('usage', () => {
+  it('labels limits and renders bars with reset times', async () => {
+    const { parseUsage, formatUsage } = await import('./usage.js');
+    const now = Date.parse('2026-11-24T19:00:00Z');
+    const limits = parseUsage({ limits: [
+      { kind: 'session', percent: 45, severity: 'normal', resets_at: '2026-11-24T23:30:00Z' },
+      { kind: 'weekly_all', percent: 85, severity: 'normal', resets_at: '2026-11-27T09:00:00Z' },
+      { kind: 'weekly_scoped', percent: 0, scope: { model: { display_name: 'Fable' } } },
+    ] });
+    expect(limits.map((l) => l.label)).toEqual(['Session (5h)', 'Week · all models', 'Week · Fable']);
+    const text = formatUsage({ plan: 'team · max_5x', limits, fetchedAt: '' }, now);
+    expect(text).toContain('🟢 Session (5h)\n   ▓▓▓▓▓░░░░░ 45%\n   resets in 4h30');
+    expect(text).toContain('🟠 Week · all models');
+    // older API shape
+    expect(parseUsage({ five_hour: { utilization: 10, resets_at: null }, seven_day: { utilization: 3 } }).map((l) => l.percent)).toEqual([10, 3]);
+    expect(formatUsage({ limits: [], error: 'boom', fetchedAt: '' })).toContain('❌ boom');
+  });
+});

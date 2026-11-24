@@ -15,6 +15,7 @@ import { Bot, InlineKeyboard, InputFile, type Context } from 'grammy';
 import { ipv4Agent, loadConfig, paths, readJson, saveConfig, writeJson, type HubConfig, type Session } from '@cchub/core';
 import { describeTool, TRUST_MSG, type PermissionDecision } from './manager.js';
 import { keyOf, splitKey, type Fleet, type FSession, type NodeApi, type ProjectInfo } from './nodes.js';
+import { formatUsage, type PlanUsage } from './usage.js';
 import { MAX_CAPTION, planDelivery, type DeliveryResult, type OutFile, type OutKind, type OutMessage } from './outbox.js';
 
 type Log = (...a: unknown[]) => void;
@@ -72,6 +73,7 @@ export function chunk(text: string, max = MAX): string[] {
 export const HELP = `CCHub bot
 In the General topic:
   /machines — connected machines
+  /usage — Claude plan usage (5h session, week) on every machine — works in any topic
   /libsync — pull the shared library on every machine
   /projects — registered projects (all machines)
   /sessions — sessions and their state
@@ -547,6 +549,16 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
     await n.keys(s.id, keys);
     return ctx.reply(`⌨ ${keys.join(' ')}`);
   }));
+  bot.command('usage', async (ctx) => {
+    const list = nodes().filter((n) => n.online);
+    const results = await Promise.all(list.map(async (n): Promise<PlanUsage> => {
+      try { return { ...(await n.usage()), machine: multi() ? n.machine : undefined }; }
+      catch (e: any) { return { machine: n.machine, limits: [], error: e.message, fetchedAt: new Date().toISOString() }; }
+    }));
+    const off = nodes().filter((n) => !n.online).map((n) => `⚫ ${n.machine} — offline`);
+    return ctx.reply([...results.map((u) => formatUsage(u)), ...off].join('\n\n'));
+  });
+
   bot.command('adopt', async (ctx) => {
     const groups = await Promise.all(nodes().filter((n) => n.online).map(async (n) => {
       try { return { n, list: await n.externals() }; } catch (e: any) { return { n, list: [], error: e.message as string }; }
@@ -692,6 +704,7 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
     { command: 'screen', description: 'Show the terminal (in a topic)' },
     { command: 'esc', description: 'Interrupt (in a topic)' },
     { command: 'keys', description: 'Send keys (in a topic)' },
+    { command: 'usage', description: 'Claude plan usage (5h / week)' },
     { command: 'adopt', description: 'Take over a Claude session running in a terminal' },
     { command: 'get', description: 'Send me a file from the session: /get <path>' },
     { command: 'trust', description: 'Trust the folder (in a topic)' },
