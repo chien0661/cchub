@@ -21,6 +21,8 @@ function tokenOk(hub: HubServerConfig | undefined, machine: string, token: strin
 }
 
 export const PING_MS = 30_000;
+/** Files up to 50 MB travel base64-encoded (+33%) inside one message. */
+export const MAX_PAYLOAD = 256 << 20;
 
 /**
  * Start listening for nodes. getHub is re-read on every connection so machines added with
@@ -32,7 +34,7 @@ export function startHub(getHub: () => HubServerConfig | undefined, fleet: Fleet
   for (const name of Object.keys(hub.machines)) if (!fleet.nodes.has(name)) fleet.add(new RemoteNode(name));
 
   const server = http.createServer((_req, res) => { res.writeHead(426); res.end('cchub hub: websocket only\n'); });
-  const wss = new WebSocketServer({ noServer: true, maxPayload: 64 << 20 });
+  const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_PAYLOAD });
 
   server.on('upgrade', (req, socket, head) => {
     const machine = String(req.headers['x-cchub-machine'] ?? '').trim();
@@ -73,6 +75,12 @@ export function startHub(getHub: () => HubServerConfig | undefined, fleet: Fleet
         return (await fleet.permissionHandler(tag(s), tool, input)) ?? null;
       }
       if (m === 'librarySync') return fleet.syncLibrary(machine);
+      if (m === 'deliver') {
+        const [id, msg] = a as [string, any];
+        const s = n.cache.get(id);
+        if (!s) throw new Error(`unknown session ${id}`);
+        return fleet.deliver(tag(s), msg);
+      }
       throw new Error(`unknown method ${m}`);
     };
     peer.on('event', (name, a) => {

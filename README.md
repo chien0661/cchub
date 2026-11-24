@@ -108,7 +108,47 @@ Trong group:
 - Trong topic của một session: gõ chữ bình thường là gửi cho Claude. Các lệnh `/screen`, `/esc`, `/keys Down Enter`, `/trust`, `/resume`, `/kill`.
 - Câu trả lời cuối của Claude được gửi vào topic; trả lời dài được gửi thành file `.md`.
 - Khi Claude xin quyền chạy tool (hook `PermissionRequest`), bot gửi nút **Allow / Deny**. Không ai bấm trong `cchub telegram timeout` giây (mặc định 300) thì hộp thoại hiện ra trong terminal như bình thường.
+- `/get <đường dẫn> [doc]` trong topic: bot gửi file từ máy chạy session (đường dẫn tương đối tính từ folder của session). Ảnh/video hiện trực tiếp; thêm `doc` để nhận file gốc.
 - Chỉ user trong allowlist mới điều khiển được bot. Token lưu ở `~/.cchub/config.json` (quyền 600).
+
+### Claude chủ động gửi ảnh, video, kết quả test
+
+Mỗi session do CCHub mở có sẵn lệnh `~/.cchub/bin/send-to-telegram` (được cho phép sẵn trong `bridge-settings.json`, không hỏi quyền) và được dặn qua `--append-system-prompt` là tự gửi khi có: screenshot UI, video demo, báo cáo test, biểu đồ, file xuất ra.
+
+```bash
+send-to-telegram -c "42 passed, 1 failed: test_login" playwright-report/index.html junit.xml
+send-to-telegram before.png after.png          # nhiều ảnh/video → gửi thành album
+send-to-telegram demo.webm                     # video; webm/mov/mkv được đổi sang MP4 nếu có ffmpeg
+send-to-telegram --doc fullpage.png            # gửi file gốc, không nén
+send-to-telegram -m "Đang chạy migrate, ~5 phút"   # chỉ gửi ghi chú
+pytest 2>&1 | tail -30 | send-to-telegram -m -     # ghi chú lấy từ stdin
+```
+
+- Ảnh: png/jpg/webp (≤ 10 MB, nếu không sẽ gửi dạng file). Screenshot quá dài mà Telegram từ chối thì tự gửi lại dạng file.
+- Video: mp4 phát trực tiếp. Video khác cần `sudo apt install ffmpeg` để tự đổi sang MP4, nếu không có thì gửi dạng file.
+- Tối đa 50 MB mỗi file (giới hạn của Bot API). Lệnh trả lỗi rõ ràng để Claude tự nén/cắt.
+- Session trên node: file được chuyển qua hub (base64 trong WebSocket) rồi hub gửi lên Telegram.
+- Từ terminal: `cchub s file <id> a.png b.mp4 -c "chú thích"`.
+- Session mở trước bản cập nhật này chưa có hướng dẫn trong system prompt: `/kill` rồi mở lại, hoặc nhắn cho Claude dùng lệnh trên.
+
+### Đưa session đang chạy ngoài terminal vào CCHub
+
+Claude Code ghi mỗi session đang chạy vào `~/.claude/sessions/<pid>.json`. CCHub dựa vào đó để tìm các session không do nó mở, dừng bản trong terminal, rồi chạy tiếp **đúng cuộc hội thoại đó** (`claude --resume`) trong tmux của CCHub. Sau đó session có topic Telegram riêng, và terminal nào cũng vào lại được bằng `cchub s attach <id>` (thoát ra: Ctrl-b d, session vẫn chạy).
+
+```bash
+cchub adopt -l                 # các session Claude đang chạy ngoài CCHub
+cchub adopt 2035569            # theo pid (hoặc session id); hỏi trước khi dừng bản trong terminal
+cchub adopt                    # trong folder dự án: session đang chạy ở đây, hoặc hội thoại gần nhất (--continue)
+cchub adopt 2035569 -k --no-attach   # không hỏi, không attach
+```
+
+- Cách gọn nhất: trong terminal gõ `/exit` để thoát Claude, rồi gõ `cchub adopt` ngay tại đó. Hội thoại chạy tiếp trong tmux, terminal được attach vào luôn, và Telegram cũng điều khiển được.
+- Từ Telegram (General): `/adopt` liệt kê các session ngoài terminal, có nút **Take over**. Tiện khi đã rời máy mà vẫn còn một session để trong terminal.
+- Các flag `--permission-mode`, `--model`, `--add-dir`, `--dangerously-skip-permissions` của bản gốc được giữ nguyên.
+- Nếu Claude đang làm dở một lượt (`busy`) thì phải thêm `-f`, vì lượt đó sẽ mất. Nên chờ nó xong.
+- Folder không phải dự án đã đăng ký vẫn được: session mang tên `ext-<tên folder>`.
+
+Mở session mới đã thuộc CCHub ngay từ đầu: thay `claude` bằng `cchub cc` (= `cchub claude`) trong bất kỳ folder nào. Tham số cho claude đặt sau `--`, ví dụ `cchub cc -- --model opus`.
 
 ## Nhiều máy: hub + node
 

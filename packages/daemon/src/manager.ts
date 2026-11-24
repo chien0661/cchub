@@ -1,8 +1,9 @@
 import { EventEmitter } from 'node:events';
 import {
-  Tmux, launchSession, loadSessions, saveSessions, removeWorktree, findProject,
-  type HubConfig, type Session, type NewSessionOptions,
+  Tmux, launchSession, loadSessions, saveSessions, removeWorktree, findProject, externalSessions, stopProcess, projectForDir, isDir,
+  type HubConfig, type Session, type NewSessionOptions, type ExternalSession,
 } from '@cchub/core';
+import { prepareFiles, type DeliveryResult, type OutMessage } from './outbox.js';
 
 export interface PermissionRequest {
   sessionId: string;
@@ -21,6 +22,22 @@ export type PermissionDecision = { behavior: 'allow'; updatedInput?: Record<stri
  */
 export type PermissionHandler = (s: Session, toolName: string, toolInput: any) => Promise<PermissionDecision | undefined>;
 
+/** Sends files/text from a session to the user (Telegram topic). */
+export type DeliverHandler = (s: Session, msg: OutMessage) => Promise<DeliveryResult>;
+
+/** Body of POST /api/sessions/:id/deliver (from ~/.cchub/bin/send-to-telegram or `cchub s file`). */
+export interface DeliverRequest { files?: string[]; text?: string; caption?: string; document?: boolean; silent?: boolean; cwd?: string }
+
+export interface AdoptOptions {
+  /** Stop the terminal process if it is still running (otherwise 409). */
+  kill?: boolean;
+  /** Also take over while Claude is in the middle of a turn (that turn is lost). */
+  force?: boolean;
+  /** Folder to look in when no ref is given; also used to resume a conversation id that is no longer running. */
+  cwd?: string;
+  title?: string;
+}
+
 export interface ManagerEvents {
   session: [Session];
   removed: [Session];
@@ -33,6 +50,7 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
   readonly tmux: Tmux;
   private sessions = new Map<string, Session>();
   permissionHandler?: PermissionHandler;
+  deliverHandler?: DeliverHandler;
 
   constructor(readonly cfg: HubConfig) {
     super();
@@ -62,8 +80,12 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
     return s;
   }
 
-  create(project: string, opts: NewSessionOptions = {}): Session {
-    if (!findProject(project)) throw new HttpError(404, `unknown project ${project}`);
+  create(project: string | undefined, opts: NewSessionOptions = {}): Session {
+    if (opts.cwd && !isDir(opts.cwd)) throw new HttpError(400, `not a folder: ${opts.cwd}`);
+    if (!project) {
+      if (!opts.cwd) throw new HttpError(400, 'project or cwd is required');
+      project = projectForDir(opts.cwd).name;
+    } else if (!findProject(project) && !opts.cwd) throw new HttpError(404, `unknown project ${project}`);
     const s = launchSession(this.cfg, this.tmux, project, opts);
     this.sessions.set(s.id, s);
     this.persist();
@@ -76,6 +98,73 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
     if (s.status === 'exited') throw new HttpError(409, `session ${s.id} has exited (resume it first)`);
     await this.tmux.sendText(s.target, text);
     return this.update(s, { lastPrompt: text });
+  }
+
+  /** Claude sessions running outside CCHub on this machine (normal terminals). */
+  externals(): ExternalSession[] {
+    return externalSessions(new Set(this.list().map((s) => s.claudeSessionId).filter((x): x is string => !!x)));
+  }
+
+  /**
+   * Move a terminal Claude session into CCHub: stop the terminal process and continue the same
+   * conversation (claude --resume) in a CCHub tmux window, so it shows up on Telegram and can be
+   * reattached from any terminal with `cchub s attach`.
+   * ref: pid or conversation id (prefix). Without ref: the session running in opts.cwd, or the
+   * most recent conversation there (claude --continue).
+   */
+  async adopt(ref: string | undefined, opts: AdoptOptions = {}): Promise<Session> {
+    const ext = this.externals();
+    let target: ExternalSession | undefined;
+    let resume: string | undefined;
+    let cwd = opts.cwd;
+    if (ref) {
+      target = ext.find((e) => String(e.pid) === ref || e.sessionId === ref || e.sessionId.startsWith(ref));
+      if (!target) {
+        if (!cwd || /^\d+$/.test(ref)) throw new HttpError(404, `no running Claude session ${ref} outside CCHub (cchub adopt -l)`);
+        resume = ref; // a conversation that is no longer running: just resume it in cwd
+      }
+    } else {
+      if (!cwd) throw new HttpError(400, 'give a pid / session id, or a folder');
+      const here = ext.filter((e) => e.cwd === cwd);
+      if (here.length > 1) throw new HttpError(409, `${here.length} Claude sessions run in ${cwd}: pick one by pid (${here.map((e) => e.pid).join(', ')})`);
+      target = here[0];
+    }
+    if (target) {
+      if (!opts.kill) throw new HttpError(409, `still running in a terminal (pid ${target.pid}, ${target.status ?? 'unknown'}). Exit it there, or take over with kill`);
+      if (target.status === 'busy' && !opts.force) throw new HttpError(409, `Claude (pid ${target.pid}) is in the middle of a turn; wait until it is idle, or force (the current turn is lost)`);
+      await stopProcess(target.pid);
+      cwd = target.cwd;
+      resume = target.sessionId;
+    }
+    if (!cwd || !isDir(cwd)) throw new HttpError(400, `folder missing: ${cwd}`);
+    const already = resume && this.list().find((s) => s.claudeSessionId === resume && s.status !== 'exited');
+    if (already) throw new HttpError(409, `conversation already runs as CCHub session ${already.id}`);
+    const proj = projectForDir(cwd);
+    const s = launchSession(this.cfg, this.tmux, proj.name, {
+      cwd,
+      ...(resume ? { resume } : { continueLast: true }),
+      claudeArgs: target?.args ?? [],
+      title: opts.title ?? (target?.name ? `${target.name} (adopted)` : 'adopted'),
+    });
+    this.sessions.set(s.id, s);
+    this.persist();
+    this.emit('session', s);
+    return s;
+  }
+
+  /** Send files and/or a note from the session to the user. Relative paths are from the session cwd. */
+  async deliver(id: string, req: DeliverRequest): Promise<DeliveryResult> {
+    const s = this.get(id);
+    const inputs = (req.files ?? []).filter((f) => typeof f === 'string' && f);
+    const text = typeof req.text === 'string' ? req.text.trim() : '';
+    if (!inputs.length && !text) throw new HttpError(400, 'nothing to send: give files and/or a text message');
+    if (!this.deliverHandler) throw new HttpError(503, 'Telegram is not set up on this machine (cchub telegram setup, or cchub node join a hub)');
+    let prepared;
+    try { prepared = prepareFiles(req.cwd || s.cwd, inputs, { asDocument: !!req.document }); }
+    catch (e: any) { throw new HttpError(400, e.message); }
+    const caption = typeof req.caption === 'string' ? req.caption.trim() || undefined : undefined;
+    const r = await this.deliverHandler(s, { text: text || undefined, caption, files: prepared.files, silent: !!req.silent });
+    return { ...r, notes: [...prepared.notes, ...r.notes] };
   }
 
   /** Raw keys, e.g. ["Escape"], ["Down","Enter"], ["1"]. */

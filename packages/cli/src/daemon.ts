@@ -108,7 +108,10 @@ export function stopDetached(): boolean {
 
 export function tmuxAttach(s: Session): never {
   const cfg = loadConfig();
-  const r = spawnSync('tmux', ['-L', cfg.tmuxSocket, 'attach', '-t', s.target], { stdio: 'inherit' });
+  // works from inside another tmux too (different server; tmux refuses unless TMUX is unset)
+  const env = { ...process.env };
+  delete env.TMUX;
+  const r = spawnSync('tmux', ['-L', cfg.tmuxSocket, 'attach', '-t', s.target], { stdio: 'inherit', env });
   process.exit(r.status ?? 0);
 }
 

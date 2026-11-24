@@ -4,6 +4,7 @@
  *  - Claude's final reply     -> posted in the topic
  *  - permission requests      -> Allow / Deny buttons (falls back to the terminal on timeout)
  *  - AskUserQuestion          -> one message per question with a button per option (or a text reply)
+ *  - files from the session    -> photos / videos / documents in the topic (send-to-telegram, /get)
  * Only users in config.telegram.allowedUsers are obeyed.
  * Sessions may live on this machine or on nodes connected to the hub (see nodes.ts).
  */
@@ -14,6 +15,7 @@ import { Bot, InlineKeyboard, InputFile, type Context } from 'grammy';
 import { ipv4Agent, loadConfig, paths, readJson, saveConfig, writeJson, type HubConfig, type Session } from '@cchub/core';
 import { describeTool, TRUST_MSG, type PermissionDecision } from './manager.js';
 import { keyOf, splitKey, type Fleet, type FSession, type NodeApi, type ProjectInfo } from './nodes.js';
+import { MAX_CAPTION, planDelivery, type DeliveryResult, type OutFile, type OutKind, type OutMessage } from './outbox.js';
 
 type Log = (...a: unknown[]) => void;
 
@@ -79,6 +81,9 @@ In a session topic:
   /screen [lines] — current terminal screen
   /esc — interrupt (Esc)     /keys <k…> — raw keys (e.g. /keys Down Enter)
   /trust — answer Yes to "trust this folder"
+  /get <path> [doc] — send me a file from the session (photo/video inline; doc = as a file)
+In General:
+  /adopt — Claude sessions running in normal terminals; take one over so it runs here (and in tmux)
   /resume — restart an exited session   /kill — end it
 Setup:
   /whoami — your Telegram user id
@@ -149,7 +154,7 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
     return safe('send', () => bot.api.sendMessage(chat, text, { message_thread_id: thread, ...extra } as any));
   }
 
-  async function postLong(s: FSession, text: string, prefix = '') {
+  async function postLong(s: FSession, text: string, prefix = '', extra: Record<string, unknown> = {}) {
     const chat = chatId();
     const thread = state.topics[keyOf(s)];
     if (!chat || !thread) return;
@@ -159,7 +164,7 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
     }
     const parts = chunk(text);
     for (let i = 0; i < parts.length; i++) {
-      await sendToSession(s, (i === 0 ? prefix : '') + parts[i]);
+      await sendToSession(s, (i === 0 ? prefix : '') + parts[i], extra);
     }
   }
 
@@ -352,6 +357,65 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
     }).then((m) => { const p = pending.get(id); if (p && m) p.messageId = m.message_id; });
   }); }
 
+  // ---------- files from sessions (send-to-telegram, /get) ----------
+  const asInput = (f: OutFile) => new InputFile(f.data ? Buffer.from(f.data, 'base64') : f.path!, f.name);
+  async function sendFile(chat: number, thread: number, f: OutFile, caption: string | undefined, silent: boolean): Promise<OutKind> {
+    const base = { message_thread_id: thread, caption, disable_notification: silent };
+    const as = async (kind: OutKind) => {
+      if (kind === 'photo') await bot.api.sendPhoto(chat, asInput(f), base);
+      else if (kind === 'video') await bot.api.sendVideo(chat, asInput(f), { ...base, supports_streaming: true });
+      else if (kind === 'animation') await bot.api.sendAnimation(chat, asInput(f), base);
+      else if (kind === 'audio') await bot.api.sendAudio(chat, asInput(f), base);
+      else await bot.api.sendDocument(chat, asInput(f), base);
+    };
+    try { await as(f.kind); return f.kind; } catch (e) {
+      // e.g. a tall full-page screenshot (PHOTO_INVALID_DIMENSIONS): still deliver it, as a file
+      if (f.kind === 'document') throw e;
+      await as('document');
+      return 'document';
+    }
+  }
+
+  async function deliver(s: FSession, msg: OutMessage): Promise<DeliveryResult> {
+    const chat = chatId();
+    const thread = chat ? await ensureTopic(s) : undefined;
+    if (!chat || !thread) throw new Error('this session has no Telegram topic (is the bot bound to a group? /bind)');
+    const r: DeliveryResult = { sent: [], errors: [], notes: [] };
+    const silent = !!msg.silent;
+    const err = (e: any) => String(e?.description ?? e?.message ?? e);
+    if (msg.text) await postLong(s, msg.text, '🤖 ', { disable_notification: silent });
+    let caption = msg.caption;
+    if (caption && caption.length > MAX_CAPTION) { await postLong(s, caption, '', { disable_notification: silent }); caption = undefined; }
+    for (const batch of planDelivery(msg.files)) {
+      if (batch.length > 1) {
+        try {
+          await bot.api.sendMediaGroup(chat, batch.map((f, i) => ({
+            type: f.kind as 'photo' | 'video' | 'document',
+            media: asInput(f),
+            caption: i === 0 ? caption : undefined,
+            ...(f.kind === 'video' ? { supports_streaming: true } : {}),
+          })) as any, { message_thread_id: thread, disable_notification: silent });
+          for (const f of batch) r.sent.push({ name: f.name, as: f.kind });
+          caption = undefined;
+          continue;
+        } catch (e) {
+          r.notes.push(`album failed (${err(e)}), sent one by one`);
+        }
+      }
+      for (const f of batch) {
+        try {
+          r.sent.push({ name: f.name, as: await sendFile(chat, thread, f, caption, silent) });
+          caption = undefined;
+        } catch (e) {
+          r.errors.push(`${f.name}: ${err(e)}`);
+        }
+      }
+    }
+    log(`telegram: ${keyOf(s)} sent ${r.sent.length} file(s)${msg.text ? ' + text' : ''}${r.errors.length ? `, ${r.errors.length} failed` : ''}`);
+    return r;
+  }
+  fleet.deliverHandler = deliver;
+
   // ---------- inbound ----------
   bot.command('whoami', (ctx) => ctx.reply(`Your Telegram user id: ${ctx.from?.id}\nAdd it with: cchub telegram allow ${ctx.from?.id}`));
 
@@ -483,6 +547,38 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
     await n.keys(s.id, keys);
     return ctx.reply(`⌨ ${keys.join(' ')}`);
   }));
+  bot.command('adopt', async (ctx) => {
+    const groups = await Promise.all(nodes().filter((n) => n.online).map(async (n) => {
+      try { return { n, list: await n.externals() }; } catch (e: any) { return { n, list: [], error: e.message as string }; }
+    }));
+    let any = false;
+    for (const g of groups) {
+      if (g.error) await ctx.reply(`❌ ${g.n.machine}: ${g.error}`);
+      for (const e of g.list) {
+        any = true;
+        const busy = e.status === 'busy';
+        const where = multi() ? `[${g.n.machine}] ` : '';
+        await ctx.reply(
+          `💻 ${where}${e.name ?? e.sessionId.slice(0, 8)} — ${e.status ?? '?'}\n${e.cwd}\npid ${e.pid}, started ${ago(e.startedAt)}${e.args.length ? `\n${e.args.join(' ')}` : ''}` +
+          `\n\nTake over: the terminal copy is stopped and the same conversation continues here + in tmux (cchub s attach).${busy ? '\n⚠ It is working right now; taking over loses the current turn.' : ''}`,
+          { reply_markup: new InlineKeyboard().text(busy ? '⚠ Take over anyway' : '📥 Take over', `adopt:${g.n.machine}:${e.pid}`) },
+        );
+      }
+    }
+    if (!any) await ctx.reply('No Claude sessions running outside CCHub.');
+  });
+
+  bot.command('get', (ctx) => needSession(ctx, async (s, n) => {
+    let p = ctx.match.trim();
+    if (!p) return ctx.reply('Usage: /get <path> [doc]\nPath is relative to the session folder, e.g. /get test-results/report.html or /get demo.mp4');
+    const asDoc = /\s+doc$/i.test(p);
+    if (asDoc) p = p.replace(/\s+doc$/i, '');
+    await bot.api.sendChatAction(ctx.chat!.id, 'upload_document', { message_thread_id: ctx.message?.message_thread_id }).catch(() => {});
+    const { file, notes } = await n.fetchFile(s.id, p, asDoc);
+    const r = await deliver(s, { files: [file] });
+    const extra = [...notes, ...r.notes, ...r.errors.map((e) => `❌ ${e}`)];
+    if (extra.length) await ctx.reply(extra.join('\n'));
+  }));
   bot.command('trust', (ctx) => needSession(ctx, async (s, n) => { await n.trust(s.id); return ctx.reply('✅ Trusted'); }));
   bot.command('resume', (ctx) => needSession(ctx, (s, n) => n.resume(s.id)));
   bot.command('kill', (ctx) => needSession(ctx, (s, n) => n.kill(s.id)));
@@ -524,6 +620,16 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
         }
         st.answer(st.options[j]);
         return ctx.answerCallbackQuery({ text: st.options[j].slice(0, 190) });
+      }
+      if (kind === 'adopt') {
+        const { machine, id: pid } = splitKey(rest);
+        await ctx.answerCallbackQuery({ text: 'Taking over…' });
+        try {
+          const s = await fleet.node(machine).adopt(pid, { kill: true, force: true });
+          await ctx.editMessageReplyMarkup().catch(() => {});
+          await ctx.reply(`📥 Now session ${s.id} (${s.project}). Look for its topic; in a terminal: cchub s attach ${s.id}`);
+        } catch (e: any) { await ctx.reply(`❌ ${e.message}`); }
+        return;
       }
       if (kind === 'trust') { const { s, n } = target(); await n.trust(s.id); await ctx.editMessageReplyMarkup(); return ctx.answerCallbackQuery({ text: 'Trusted' }); }
       if (kind === 'kill') { const { s, n } = target(); await n.kill(s.id); return ctx.answerCallbackQuery({ text: 'Killed' }); }
@@ -586,6 +692,8 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
     { command: 'screen', description: 'Show the terminal (in a topic)' },
     { command: 'esc', description: 'Interrupt (in a topic)' },
     { command: 'keys', description: 'Send keys (in a topic)' },
+    { command: 'adopt', description: 'Take over a Claude session running in a terminal' },
+    { command: 'get', description: 'Send me a file from the session: /get <path>' },
     { command: 'trust', description: 'Trust the folder (in a topic)' },
     { command: 'resume', description: 'Resume an exited session' },
     { command: 'kill', description: 'End the session' },

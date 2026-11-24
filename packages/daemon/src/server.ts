@@ -55,15 +55,18 @@ export function createServer(cfg: HubConfig, mgr: SessionManager, extra: Route[]
     }),
     route('GET', '/api/sessions', () => mgr.list()),
     route('POST', '/api/sessions', (_r, b) => {
-      if (!b.project) throw new HttpError(400, 'project is required');
-      return mgr.create(b.project, { title: b.title, worktree: !!b.worktree, claudeArgs: b.claudeArgs });
+      if (!b.project && !b.cwd) throw new HttpError(400, 'project or cwd is required');
+      return mgr.create(b.project, { title: b.title, worktree: !!b.worktree, claudeArgs: b.claudeArgs, cwd: b.cwd });
     }),
+    route('GET', '/api/external', () => mgr.externals()),
+    route('POST', '/api/adopt', (_r, b) => mgr.adopt(b.ref ? String(b.ref) : undefined, { kill: !!b.kill, force: !!b.force, cwd: b.cwd, title: b.title })),
     route('GET', '/api/sessions/:id', (_r, _b, p) => mgr.get(p.id)),
     route('GET', '/api/sessions/:id/screen', (_r, _b, p, u) => ({ text: mgr.screen(p.id, Number(u.searchParams.get('lines') ?? 60)) })),
     route('POST', '/api/sessions/:id/send', (_r, b, p) => {
       if (typeof b.text !== 'string' || !b.text) throw new HttpError(400, 'text is required');
       return mgr.send(p.id, b.text);
     }),
+    route('POST', '/api/sessions/:id/deliver', (_r, b, p) => mgr.deliver(p.id, b)),
     route('POST', '/api/sessions/:id/keys', (_r, b, p) => mgr.keys(p.id, Array.isArray(b.keys) ? b.keys : [])),
     route('POST', '/api/sessions/:id/interrupt', (_r, _b, p) => mgr.interrupt(p.id)),
     route('POST', '/api/sessions/:id/resume', (_r, _b, p) => mgr.resume(p.id)),
