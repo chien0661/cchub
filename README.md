@@ -104,6 +104,7 @@ Một bot, một supergroup có bật Topics, mỗi session một topic.
 3. Tạo group, bật **Topics**, thêm bot làm **admin** có quyền *Manage topics*, rồi gửi `/bind` trong group.
 
 Trong group:
+- `/menu` (hoặc `/start`): bảng nút bấm cho mọi lệnh. Ở General: Sessions, New session (chọn project bằng nút), Projects, Machines, Usage, Adopt, Sync library. Trong topic của session: Screen, Status, Esc, Trust, Get file, Keys, phím nhanh (Enter ↑ ↓ 1 2 3) để trả lời hộp thoại trong terminal, Resume, Kill (có xác nhận). Gõ `/` cũng hiện danh sách lệnh kèm mô tả.
 - General: `/projects`, `/sessions`, `/new <project> [wt] [mode=default]`.
 - `/usage` (gõ ở đâu cũng được): mức dùng gói Claude của từng máy, gồm phiên 5h, tuần và theo model, kèm giờ reset. Số liệu giống `/usage` trong Claude, lấy bằng token đăng nhập sẵn có trên máy (chỉ đọc, không refresh). Ở terminal: `cchub usage`.
 - Trong topic của một session: gõ chữ bình thường là gửi cho Claude. Các lệnh `/screen`, `/esc`, `/keys Down Enter`, `/trust`, `/resume`, `/kill`.

@@ -11,7 +11,7 @@
 import crypto from 'node:crypto';
 import https from 'node:https';
 import path from 'node:path';
-import { Bot, InlineKeyboard, InputFile, type Context } from 'grammy';
+import { Bot, InlineKeyboard, InputFile, type CommandContext, type Context } from 'grammy';
 import { ipv4Agent, loadConfig, paths, readJson, saveConfig, writeJson, type HubConfig, type Session } from '@cchub/core';
 import { describeTool, TRUST_MSG, type PermissionDecision } from './manager.js';
 import { keyOf, splitKey, type Fleet, type FSession, type NodeApi, type ProjectInfo } from './nodes.js';
@@ -70,7 +70,31 @@ export function chunk(text: string, max = MAX): string[] {
   return out;
 }
 
+/** Shown when typing "/" (or the Menu button) in every chat. */
+export const BOT_COMMANDS = [
+  { command: 'menu', description: '📋 All commands as buttons' },
+  { command: 'sessions', description: 'List sessions and their state' },
+  { command: 'new', description: 'Start Claude: /new [machine:]<project> [wt] [mode=plan]' },
+  { command: 'usage', description: 'Claude plan usage (5h / week)' },
+  { command: 'screen', description: 'Terminal screen of this session [lines]' },
+  { command: 'status', description: 'State of this session' },
+  { command: 'esc', description: 'Interrupt Claude (Esc)' },
+  { command: 'keys', description: 'Send keys: /keys Down Enter' },
+  { command: 'get', description: 'Send me a file: /get <path> [doc]' },
+  { command: 'trust', description: 'Answer Yes to "trust this folder"' },
+  { command: 'resume', description: 'Restart an exited session' },
+  { command: 'kill', description: 'End this session' },
+  { command: 'projects', description: 'Registered projects' },
+  { command: 'machines', description: 'Connected machines' },
+  { command: 'adopt', description: 'Take over a Claude running in a terminal' },
+  { command: 'libsync', description: 'Pull the shared library everywhere' },
+  { command: 'whoami', description: 'Your Telegram user id' },
+  { command: 'bind', description: 'Use this forum group for topics' },
+  { command: 'help', description: 'Help' },
+];
+
 export const HELP = `CCHub bot
+  /menu — every command as buttons (session controls inside a topic)
 In the General topic:
   /machines — connected machines
   /usage — Claude plan usage (5h session, week) on every machine — works in any topic
@@ -419,6 +443,9 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
   fleet.deliverHandler = deliver;
 
   // ---------- inbound ----------
+  type Handler = (ctx: Context) => unknown;
+  const handlers = new Map<string, Handler>();
+  const cmd = (name: string, h: (ctx: CommandContext<Context>) => unknown) => { handlers.set(name, h as Handler); bot.command(name, h); };
   bot.command('whoami', (ctx) => ctx.reply(`Your Telegram user id: ${ctx.from?.id}\nAdd it with: cchub telegram allow ${ctx.from?.id}`));
 
   // Everything below requires an allowed user.
@@ -437,7 +464,7 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
     await next();
   });
 
-  bot.command('bind', async (ctx) => {
+  cmd('bind', async (ctx) => {
     if (ctx.chat.type !== 'supergroup' || !(ctx.chat as any).is_forum) return ctx.reply('Use /bind in a supergroup with Topics enabled (bot must be admin with "Manage topics").');
     const c = loadConfig();
     c.telegram.chatId = ctx.chat.id;
@@ -447,8 +474,6 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
     for (const s of live) await ensureTopic(s);
   });
 
-  bot.command('help', (ctx) => ctx.reply(HELP));
-  bot.command('start', (ctx) => ctx.reply(HELP));
 
   const nodes = () => [...fleet.nodes.values()].sort((a, b) => Number(b.local) - Number(a.local) || a.machine.localeCompare(b.machine));
   const multi = () => fleet.nodes.size > 1;
@@ -459,20 +484,20 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
     }));
   }
 
-  bot.command('machines', (ctx) => ctx.reply(nodes().map((n) => {
+  cmd('machines', (ctx) => ctx.reply(nodes().map((n) => {
     const count = n.sessions().filter((s) => s.status !== 'exited').length;
     const where = n.local ? ' (hub, this machine)' : '';
     const seen = n.online ? '' : ` — offline, last seen ${ago((n as any).lastSeen)}`;
     return `${n.online ? '🟢' : '⚫'} ${n.machine}${where} — ${count} running session(s)${seen}`;
   }).join('\n') + (multi() ? '' : '\n\nAdd a machine on the hub: cchub hub add-machine <name>')));
 
-  bot.command('libsync', async (ctx) => {
+  cmd('libsync', async (ctx) => {
     await ctx.reply('🔄 Pulling the shared library on every machine…');
     const results = await fleet.syncLibrary();
     return ctx.reply(results.map((r) => `${r.ok ? '✅' : '❌'} ${r.machine}: ${r.summary}`).join('\n') || 'No machines.');
   });
 
-  bot.command('projects', async (ctx) => {
+  cmd('projects', async (ctx) => {
     const groups = await allProjects();
     const lines: string[] = [];
     for (const g of groups) {
@@ -483,7 +508,7 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
     return ctx.reply(lines.length ? lines.join('\n') : 'No projects. Add one with: cchub project add <dir>');
   });
 
-  bot.command('sessions', (ctx) => {
+  cmd('sessions', (ctx) => {
     const lines: string[] = [];
     for (const n of nodes()) {
       const list = n.sessions();
@@ -494,7 +519,7 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
     return ctx.reply(lines.length ? lines.join('\n') : 'No sessions. /new <project>');
   });
 
-  bot.command('new', async (ctx) => {
+  cmd('new', async (ctx) => {
     const args = ctx.match.split(/\s+/).filter(Boolean);
     const target = args.find((a) => !a.includes('=') && a !== 'wt');
     if (!target) return ctx.reply('Usage: /new [machine:]<project> [wt] [mode=default]');
@@ -519,10 +544,11 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
     }
   });
 
-  const inSession = (ctx: Context): FSession | undefined => sessionForThread(ctx.message?.message_thread_id);
+  // ctx.msg: the command message, or the message holding a tapped menu button
+  const inSession = (ctx: Context): FSession | undefined => sessionForThread(ctx.msg?.message_thread_id);
   /** Reply explaining why this topic has no reachable session; true if handled. */
   const explainMissing = async (ctx: Context): Promise<boolean> => {
-    const key = keyForThread(ctx.message?.message_thread_id);
+    const key = keyForThread(ctx.msg?.message_thread_id);
     if (!key) return false;
     const { machine } = splitKey(key);
     const n = fleet.nodes.get(machine);
@@ -537,19 +563,19 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
     try { await fn(s, n); } catch (e: any) { await ctx.reply(`❌ ${e.message}`); }
   };
 
-  bot.command('screen', (ctx) => needSession(ctx, async (s, node) => {
+  cmd('screen', (ctx) => needSession(ctx, async (s, node) => {
     const n = Math.min(Number(ctx.match) || 40, 200);
     const text = (await node.screen(s.id, n)).split('\n').map((l) => l.replace(/\s+$/, '')).join('\n').replace(/\n{3,}/g, '\n\n');
     for (const part of chunk(text || '(empty)', 3800)) await ctx.reply('```\n' + part.replace(/```/g, "'''") + '\n```', { parse_mode: 'Markdown' }).catch(() => ctx.reply(part));
   }));
-  bot.command('esc', (ctx) => needSession(ctx, async (s, n) => { await n.interrupt(s.id); return ctx.reply('⎋ Esc sent'); }));
-  bot.command('keys', (ctx) => needSession(ctx, async (s, n) => {
+  cmd('esc', (ctx) => needSession(ctx, async (s, n) => { await n.interrupt(s.id); return ctx.reply('⎋ Esc sent'); }));
+  cmd('keys', (ctx) => needSession(ctx, async (s, n) => {
     const keys = ctx.match.split(/\s+/).filter(Boolean);
     if (!keys.length) return ctx.reply('Usage: /keys Down Enter   (tmux key names: Enter Escape Up Down Tab C-c 1 2 …)');
     await n.keys(s.id, keys);
     return ctx.reply(`⌨ ${keys.join(' ')}`);
   }));
-  bot.command('usage', async (ctx) => {
+  cmd('usage', async (ctx) => {
     const list = nodes().filter((n) => n.online);
     const results = await Promise.all(list.map(async (n): Promise<PlanUsage> => {
       try { return { ...(await n.usage()), machine: multi() ? n.machine : undefined }; }
@@ -559,7 +585,7 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
     return ctx.reply([...results.map((u) => formatUsage(u)), ...off].join('\n\n'));
   });
 
-  bot.command('adopt', async (ctx) => {
+  cmd('adopt', async (ctx) => {
     const groups = await Promise.all(nodes().filter((n) => n.online).map(async (n) => {
       try { return { n, list: await n.externals() }; } catch (e: any) { return { n, list: [], error: e.message as string }; }
     }));
@@ -580,21 +606,78 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
     if (!any) await ctx.reply('No Claude sessions running outside CCHub.');
   });
 
-  bot.command('get', (ctx) => needSession(ctx, async (s, n) => {
+  cmd('get', (ctx) => needSession(ctx, async (s, n) => {
     let p = ctx.match.trim();
     if (!p) return ctx.reply('Usage: /get <path> [doc]\nPath is relative to the session folder, e.g. /get test-results/report.html or /get demo.mp4');
     const asDoc = /\s+doc$/i.test(p);
     if (asDoc) p = p.replace(/\s+doc$/i, '');
-    await bot.api.sendChatAction(ctx.chat!.id, 'upload_document', { message_thread_id: ctx.message?.message_thread_id }).catch(() => {});
+    await bot.api.sendChatAction(ctx.chat!.id, 'upload_document', { message_thread_id: ctx.msg?.message_thread_id }).catch(() => {});
     const { file, notes } = await n.fetchFile(s.id, p, asDoc);
     const r = await deliver(s, { files: [file] });
     const extra = [...notes, ...r.notes, ...r.errors.map((e) => `❌ ${e}`)];
     if (extra.length) await ctx.reply(extra.join('\n'));
   }));
-  bot.command('trust', (ctx) => needSession(ctx, async (s, n) => { await n.trust(s.id); return ctx.reply('✅ Trusted'); }));
-  bot.command('resume', (ctx) => needSession(ctx, (s, n) => n.resume(s.id)));
-  bot.command('kill', (ctx) => needSession(ctx, (s, n) => n.kill(s.id)));
-  bot.command('status', (ctx) => needSession(ctx, (s) => ctx.reply(`${ICON[s.status]} ${s.status}${s.waitingFor ? ` — ${s.waitingFor}` : ''}\n${s.machine}: ${s.cwd}`)));
+  cmd('trust', (ctx) => needSession(ctx, async (s, n) => { await n.trust(s.id); return ctx.reply('✅ Trusted'); }));
+  cmd('resume', (ctx) => needSession(ctx, (s, n) => n.resume(s.id)));
+  cmd('kill', (ctx) => needSession(ctx, (s, n) => n.kill(s.id)));
+  cmd('status', (ctx) => needSession(ctx, (s) => ctx.reply(`${ICON[s.status]} ${s.status}${s.waitingFor ? ` — ${s.waitingFor}` : ''}\n${s.machine}: ${s.cwd}`)));
+
+  // ---------- /menu: every command as a button ----------
+  /** Commands that need an argument: a tap explains how to type them. */
+  const HINT: Record<string, string> = {
+    keys: '⌨ /keys <keys…> — e.g. /keys Down Enter, /keys 2, /keys C-c',
+    get: '📎 /get <path> [doc] — e.g. /get test-results/report.html',
+  };
+  function menuFor(ctx: Context): { text: string; kb: InlineKeyboard } {
+    const s = inSession(ctx);
+    const kb = new InlineKeyboard();
+    if (s) {
+      kb.text('🖥 Screen', 'm:screen').text('ℹ️ Status', 'm:status').row()
+        .text('⎋ Esc', 'm:esc').text('✅ Trust folder', 'm:trust').row()
+        .text('📎 Get file', 'm:get').text('⌨ Keys', 'm:keys').row()
+        .text('↵ Enter', 'k:Enter').text('↑', 'k:Up').text('↓', 'k:Down').text('1', 'k:1').text('2', 'k:2').text('3', 'k:3').row()
+        .text('▶️ Resume', 'm:resume').text('🛑 Kill', 'm:killask').row()
+        .text('📊 Usage', 'm:usage').text('📋 All sessions', 'm:sessions');
+      return { text: `${ICON[s.status]} ${s.project} · ${s.title} (${s.id}${label(s) ? ` on ${s.machine}` : ''}) — ${s.status}${s.waitingFor ? `\n⚠ ${s.waitingFor}` : ''}\nType normally to talk to Claude.`, kb };
+    }
+    kb.text('📋 Sessions', 'm:sessions').text('➕ New session', 'm:newpick').row()
+      .text('📁 Projects', 'm:projects').text('🖥 Machines', 'm:machines').row()
+      .text('📊 Usage', 'm:usage').text('📥 Adopt terminal', 'm:adopt').row()
+      .text('🔄 Sync library', 'm:libsync').text('❓ Help', 'm:help');
+    return { text: 'CCHub — tap a command. In a session topic, /menu shows that session\'s controls.', kb };
+  }
+  const showMenu = (ctx: Context) => { const m = menuFor(ctx); return ctx.reply(m.text, { reply_markup: m.kb }); };
+  cmd('menu', showMenu);
+  cmd('start', showMenu);
+  cmd('help', (ctx) => ctx.reply(HELP, { reply_markup: menuFor(ctx).kb }));
+
+  /** A tapped menu button: run the same handler as the typed command. */
+  async function runMenu(ctx: Context, name: string): Promise<void> {
+    if (HINT[name]) { await ctx.reply(HINT[name]); return; }
+    if (name === 'killask') {
+      const s = inSession(ctx);
+      if (!s) { await ctx.reply('Use this inside a session topic.'); return; }
+      await ctx.reply(`🛑 End session ${s.id} (${s.project})?`, { reply_markup: new InlineKeyboard().text('🛑 Yes, kill it', `kill:${keyOf(s)}`) });
+      return;
+    }
+    if (name === 'newpick') {
+      const groups = await allProjects();
+      const kb = new InlineKeyboard();
+      let n = 0;
+      for (const g of groups) for (const p of g.projects) {
+        const data = `np:${g.node.machine}:${p.name}`;
+        if (data.length > 64) continue;
+        kb.text(`${multi() ? `[${g.node.machine}] ` : ''}${p.name}`.slice(0, 60), data).row();
+        n++;
+      }
+      await ctx.reply(n ? '➕ Start Claude in which project? (worktree / mode: type /new <project> wt mode=plan)' : 'No projects. Add one with: cchub project add <dir>', n ? { reply_markup: kb } : {});
+      return;
+    }
+    const h = handlers.get(name);
+    if (!h) return;
+    (ctx as any).match = '';
+    await h(ctx);
+  }
 
   bot.on('callback_query:data', async (ctx) => {
     const data = ctx.callbackQuery.data;
@@ -608,6 +691,24 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
       return { s, n: nodeOf(s) };
     };
     try {
+      if (kind === 'm') {
+        await ctx.answerCallbackQuery();
+        await runMenu(ctx, rest);
+        return;
+      }
+      if (kind === 'k') {
+        const s = inSession(ctx);
+        if (!s) return ctx.answerCallbackQuery({ text: 'Session not found' });
+        await nodeOf(s).keys(s.id, [rest]);
+        return ctx.answerCallbackQuery({ text: `⌨ ${rest}` });
+      }
+      if (kind === 'np') {
+        const { machine, id: project } = splitKey(rest);
+        await ctx.answerCallbackQuery({ text: `Starting ${project}…` });
+        const s = await fleet.node(machine).create(project, {});
+        await ctx.reply(`⏳ Started ${s.id} for ${project}${multi() ? ` on ${machine}` : ''}. Look for its topic.`);
+        return;
+      }
       if (kind === 'perm') {
         const p = pending.get(id);
         if (!p) return ctx.answerCallbackQuery({ text: 'Already answered or expired' });
@@ -695,25 +796,7 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
   });
 
   bot.catch((e) => log('telegram error:', e.message));
-  await bot.api.setMyCommands([
-    { command: 'sessions', description: 'List sessions' },
-    { command: 'new', description: 'Start Claude: /new <project> [wt]' },
-    { command: 'projects', description: 'List projects' },
-    { command: 'machines', description: 'Connected machines' },
-    { command: 'libsync', description: 'Pull the shared library everywhere' },
-    { command: 'screen', description: 'Show the terminal (in a topic)' },
-    { command: 'esc', description: 'Interrupt (in a topic)' },
-    { command: 'keys', description: 'Send keys (in a topic)' },
-    { command: 'usage', description: 'Claude plan usage (5h / week)' },
-    { command: 'adopt', description: 'Take over a Claude session running in a terminal' },
-    { command: 'get', description: 'Send me a file from the session: /get <path>' },
-    { command: 'trust', description: 'Trust the folder (in a topic)' },
-    { command: 'resume', description: 'Resume an exited session' },
-    { command: 'kill', description: 'End the session' },
-    { command: 'whoami', description: 'Your user id' },
-    { command: 'bind', description: 'Use this group for topics' },
-    { command: 'help', description: 'Help' },
-  ]).catch(() => {});
+  await bot.api.setMyCommands(BOT_COMMANDS).catch((e) => log('telegram setMyCommands:', e.description ?? e.message));
   // keep updates that arrived while the daemon was restarting (Telegram holds them ~24h)
   void bot.start({ drop_pending_updates: false, onStart: () => log(`telegram: @${me.username} polling, chat ${chatId() ?? '(not bound: /bind in a forum group)'}`) });
   return bot;
