@@ -314,6 +314,17 @@ ss.command('screen <id>').option('-n, --lines <n>', 'lines of scrollback', '40')
   console.log((await d.api('GET', `/api/sessions/${id}/screen?lines=${o.lines}`)).text);
 }));
 
+ss.command('file <id> [files...]').description('Send files and/or a note to the session\'s Telegram topic')
+  .option('-c, --caption <text>', 'caption for the files')
+  .option('-m, --message <text>', 'text message (sent before the files)')
+  .option('--doc', 'send images/videos as files (no compression)')
+  .action(act(async (id: string, files: string[], o: any) => {
+    const r = await d.api('POST', `/api/sessions/${id}/deliver`, { files: files.map((f) => path.resolve(f)), caption: o.caption, text: o.message, document: !!o.doc });
+    for (const s of r.sent) console.log(c.ok(`sent ${s.name} (${s.as})`));
+    for (const n of r.notes) console.log(c.dim(`note: ${n}`));
+    for (const e of r.errors) console.log(c.warn(`error: ${e}`));
+  }));
+
 ss.command('attach <id>').description('Attach your terminal to the session (detach: Ctrl-b d)').action(act(async (id: string) => {
   d.tmuxAttach(await d.api<hub.Session>('GET', `/api/sessions/${id}`));
 }));
@@ -329,6 +340,54 @@ ss.command('kill <id>').option('--remove-worktree', 'also delete its git worktre
   await d.api('DELETE', `/api/sessions/${id}${o.removeWorktree ? '?worktree=remove' : ''}`);
   console.log(`killed ${id}`);
 }));
+
+// ---------------- terminal sessions <-> cchub ----------------
+const ask = async (q: string): Promise<boolean> => {
+  if (!process.stdin.isTTY) return false;
+  const rl = (await import('node:readline/promises')).createInterface({ input: process.stdin, output: process.stdout });
+  const a = await rl.question(q);
+  rl.close();
+  return /^y(es)?$/i.test(a.trim());
+};
+
+program.command('adopt [ref]')
+  .description('Move a Claude session running in a normal terminal into CCHub (Telegram + tmux). ref: pid or session id; none = the session in this folder, or its last conversation')
+  .option('-l, --list', 'list Claude sessions running outside CCHub')
+  .option('-k, --kill', 'stop the terminal process without asking')
+  .option('-f, --force', 'take over even while Claude is in the middle of a turn')
+  .option('-t, --title <title>')
+  .option('--no-attach', 'do not attach this terminal afterwards')
+  .action(act(async (ref: string | undefined, o: any) => {
+    if (o.list) {
+      const list = await d.api<hub.ExternalSession[]>('GET', '/api/external');
+      if (!list.length) return console.log('no Claude sessions outside CCHub');
+      for (const e of list) console.log(`${String(e.pid).padEnd(8)} ${(e.status ?? '?').padEnd(8)} ${e.sessionId.slice(0, 8)}  ${e.cwd}${e.args.length ? c.dim('  ' + e.args.join(' ')) : ''}`);
+      return;
+    }
+    const body = { ref, cwd: process.cwd(), kill: !!o.kill, force: !!o.force, title: o.title };
+    let s: hub.Session;
+    try {
+      s = await d.api<hub.Session>('POST', '/api/adopt', body);
+    } catch (e: any) {
+      if (!/still running|middle of a turn/.test(e.message)) throw e;
+      console.log(c.warn(e.message));
+      if (!(await ask('Stop it there and continue the conversation in CCHub? [y/N] '))) return;
+      s = await d.api<hub.Session>('POST', '/api/adopt', { ...body, kill: true, force: true });
+    }
+    printSession(s);
+    console.log(c.dim(`  on Telegram: its own topic; in any terminal: cchub s attach ${s.id} (detach: Ctrl-b d)`));
+    if (o.attach) d.tmuxAttach(s);
+  }));
+
+program.command('claude [args...]').alias('cc')
+  .description('Start Claude in this folder as a CCHub session (Telegram + tmux) and attach. Extra args go to claude, after --')
+  .option('-t, --title <title>')
+  .option('--no-attach', 'start in the background')
+  .action(act(async (args: string[], o: any) => {
+    const s = await d.api<hub.Session>('POST', '/api/sessions', { cwd: process.cwd(), title: o.title, claudeArgs: args ?? [] });
+    printSession(s);
+    if (o.attach) d.tmuxAttach(s);
+  }));
 
 // ---------------- telegram ----------------
 const tg = program.command('telegram').alias('tg').description('Telegram bot: one forum topic per session');

@@ -6,10 +6,11 @@
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
-import { listProjects, paths, type NewSessionOptions, type Session } from '@cchub/core';
-import type { PermissionDecision, SessionManager } from './manager.js';
+import { listProjects, paths, type ExternalSession, type NewSessionOptions, type Session } from '@cchub/core';
+import type { AdoptOptions, PermissionDecision, SessionManager } from './manager.js';
 import type { Peer } from './rpc.js';
 import { runLibraryPull, type PullSummary } from './libsync.js';
+import { prepareFiles, type DeliveryResult, type OutFile, type OutMessage } from './outbox.js';
 
 export type FSession = Session & { machine: string };
 export interface ProjectInfo { name: string; plugins: string[] }
@@ -39,10 +40,16 @@ export interface NodeApi {
   upload(id: string, name: string, data: Buffer | string): Promise<string>;
   /** git pull the shared library on that machine and update its projects. */
   libraryPull(): Promise<PullSummary>;
+  /** Read a file on that machine (relative to the session cwd) to send it to the user. */
+  fetchFile(id: string, file: string, asDocument?: boolean): Promise<{ file: OutFile; notes: string[] }>;
+  /** Claude sessions running in normal terminals on that machine. */
+  externals(): Promise<ExternalSession[]>;
+  /** Move a terminal session into CCHub (see SessionManager.adopt). */
+  adopt(ref: string | undefined, opts?: AdoptOptions): Promise<Session>;
 }
 
 /** Methods a hub may invoke on a node over the link. */
-export const NODE_METHODS = ['projects', 'create', 'send', 'keys', 'interrupt', 'screen', 'kill', 'resume', 'trust', 'upload', 'libraryPull'] as const;
+export const NODE_METHODS = ['projects', 'create', 'send', 'keys', 'interrupt', 'screen', 'kill', 'resume', 'trust', 'upload', 'libraryPull', 'fetchFile', 'externals', 'adopt'] as const;
 
 export function saveUpload(sessionId: string, name: string, data: Buffer): string {
   const dir = path.join(paths.home, 'uploads', sessionId.replace(/[^\w-]/g, '_'));
@@ -71,6 +78,13 @@ export class LocalNode implements NodeApi {
     return saveUpload(s.id, name, Buffer.isBuffer(data) ? data : Buffer.from(data, 'base64'));
   }
   libraryPull() { return runLibraryPull(); }
+  async fetchFile(id: string, file: string, asDocument = false) {
+    const s = this.mgr.get(id);
+    const r = prepareFiles(s.cwd, [file], { asDocument });
+    return { file: r.files[0], notes: r.notes };
+  }
+  async externals() { return this.mgr.externals(); }
+  adopt(ref: string | undefined, opts: AdoptOptions = {}) { return this.mgr.adopt(ref, opts); }
 }
 
 export class RemoteNode implements NodeApi {
@@ -99,6 +113,11 @@ export class RemoteNode implements NodeApi {
     return this.call<string>('upload', [id, name, Buffer.isBuffer(data) ? data.toString('base64') : data], 120_000);
   }
   libraryPull() { return this.call<PullSummary>('libraryPull', [], 11 * 60_000); }
+  fetchFile(id: string, file: string, asDocument = false) {
+    return this.call<{ file: OutFile; notes: string[] }>('fetchFile', [id, file, asDocument], 11 * 60_000);
+  }
+  externals() { return this.call<ExternalSession[]>('externals', []); }
+  adopt(ref: string | undefined, opts: AdoptOptions = {}) { return this.call<Session>('adopt', [ref, opts], 60_000); }
 }
 
 export interface FleetEvents {
@@ -110,11 +129,15 @@ export interface FleetEvents {
   machine: [NodeApi];
 }
 
+export type FleetDeliverHandler = (s: FSession, msg: OutMessage) => Promise<DeliveryResult>;
+
 export type FleetPermissionHandler = (s: FSession, toolName: string, toolInput: any) => Promise<PermissionDecision | undefined>;
 
 export class Fleet extends EventEmitter<FleetEvents> {
   readonly nodes = new Map<string, NodeApi>();
   permissionHandler?: FleetPermissionHandler;
+  /** Set by the Telegram bot: sends a session's files/notes to its topic. */
+  deliverHandler?: FleetDeliverHandler;
 
   constructor(readonly localMachine: string) { super(); }
 
@@ -150,6 +173,11 @@ export class Fleet extends EventEmitter<FleetEvents> {
     }));
   }
 
+  deliver(s: FSession, msg: OutMessage): Promise<DeliveryResult> {
+    if (!this.deliverHandler) return Promise.reject(new Error('the Telegram bot is not running on the hub'));
+    return this.deliverHandler(s, msg);
+  }
+
   /** Register this daemon's own sessions and route their events through the fleet. */
   attachLocal(mgr: SessionManager): LocalNode {
     const n = this.add(new LocalNode(this.localMachine, mgr));
@@ -159,6 +187,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
     mgr.on('reply', (s, t) => this.emit('reply', tag(s), t));
     mgr.on('notification', (s, x) => this.emit('notification', tag(s), x));
     mgr.permissionHandler = (s, tool, input) => this.permissionHandler ? this.permissionHandler(tag(s), tool, input) : Promise.resolve(undefined);
+    mgr.deliverHandler = (s, msg) => this.deliver(tag(s), msg);
     return n;
   }
 }

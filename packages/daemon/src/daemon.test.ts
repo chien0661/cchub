@@ -188,3 +188,141 @@ describe('hub <-> node link', () => {
     }
   });
 });
+
+describe('outbound files', () => {
+  it('picks a Telegram kind and groups files into albums', async () => {
+    const { fileKind, planDelivery } = await import('./outbox.js');
+    expect(fileKind('a.PNG', 1000)).toBe('photo');
+    expect(fileKind('a.png', 11 * 1024 * 1024)).toBe('document');
+    expect(fileKind('a.png', 1000, true)).toBe('document');
+    expect(fileKind('demo.mp4', 1000)).toBe('video');
+    expect(fileKind('x.gif', 1000)).toBe('animation');
+    expect(fileKind('report.html', 1000)).toBe('document');
+    const f = (name: string, kind: any) => ({ name, kind, size: 1 });
+    const plan = planDelivery([f('1.png', 'photo'), f('r.html', 'document'), f('2.mp4', 'video'), f('x.gif', 'animation'), f('j.xml', 'document')]);
+    expect(plan.map((b) => b.map((x) => x.name))).toEqual([['1.png', '2.mp4'], ['r.html', 'j.xml'], ['x.gif']]);
+    const many = planDelivery(Array.from({ length: 12 }, (_, i) => f(`${i}.png`, 'photo')));
+    expect(many.map((b) => b.length)).toEqual([10, 2]);
+  });
+
+  it('delivers files from the session script through the daemon', async () => {
+    const { writeBridgeSettings, sendScriptFile } = await import('@cchub/core');
+    const { execFileSync } = await import('node:child_process');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cchub-files-'));
+    fs.writeFileSync(path.join(dir, 'shot.png'), 'png-bytes');
+    fs.writeFileSync(path.join(dir, 'report.html'), '<html>');
+    const m = manager([fakeSession('ff6', { cwd: dir })]);
+    const cfg = loadConfig();
+    writeBridgeSettings(cfg);
+    const got: any[] = [];
+    m.deliverHandler = async (_s, msg) => { got.push(msg); return { sent: msg.files.map((x) => ({ name: x.name, as: x.kind })), errors: [], notes: [] }; };
+    const srv = createServer(cfg, m);
+    await new Promise<void>((r) => srv.listen(0, '127.0.0.1', () => r()));
+    const env = { ...process.env, CCHUB_SESSION: 'ff6', CCHUB_TOKEN: cfg.token, CCHUB_PORT: String((srv.address() as any).port) };
+    const runScript = (args: string[]) => new Promise<{ code: number; out: string }>((resolve) => {
+      import('node:child_process').then(({ execFile }) => execFile(sendScriptFile(), args, { cwd: dir, env }, (e, stdout, stderr) => resolve({ code: (e as any)?.code ?? 0, out: stdout + stderr })));
+    });
+    try {
+      const ok = await runScript(['-c', '12 passed', 'shot.png', 'report.html']);
+      expect(ok.code).toBe(0);
+      expect(ok.out).toContain('sent shot.png (photo)');
+      expect(got[0]).toMatchObject({ caption: '12 passed', files: [{ name: 'shot.png', kind: 'photo', path: path.join(dir, 'shot.png') }, { name: 'report.html', kind: 'document' }] });
+
+      const note = await runScript(['-m', 'halfway there']);
+      expect(note.code).toBe(0);
+      expect(got[1]).toMatchObject({ text: 'halfway there', files: [] });
+
+      const missing = await runScript(['nope.png']);
+      expect(missing.code).toBe(1);
+      expect(missing.out).toMatch(/no such file/);
+      expect(got.length).toBe(2);
+    } finally {
+      srv.close();
+    }
+    // outside a CCHub session the script refuses instead of guessing
+    expect(() => execFileSync(sendScriptFile(), ['x.png'], { env: { PATH: process.env.PATH }, stdio: 'pipe' })).toThrow();
+    // Claude may run it without a permission prompt
+    const settings = JSON.parse(fs.readFileSync(path.join(process.env.CCHUB_HOME!, 'bridge-settings.json'), 'utf8'));
+    expect(settings.permissions.allow).toContain(`Bash(${sendScriptFile()}:*)`);
+  });
+
+  it('relays files from a node to the hub bot, with the bytes inline', async () => {
+    const { Fleet } = await import('./nodes.js');
+    const { startHub } = await import('./hub.js');
+    const { startLink } = await import('./link.js');
+    const { hashToken } = await import('@cchub/core');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cchub-relay-'));
+    fs.writeFileSync(path.join(dir, 'a.png'), 'hello');
+    const hubCfg = { host: '127.0.0.1', port: 0, machines: { win: { tokenHash: hashToken('t'), addedAt: '' } } };
+    const fleet = new Fleet('linux');
+    const srv = await startHub(() => hubCfg, fleet, () => {});
+    const remoteMgr = manager([fakeSession('gg7', { cwd: dir })]);
+    remoteMgr.get('gg7').status = 'idle';
+    const link = startLink({ url: `ws://127.0.0.1:${(srv.address() as any).port}`, token: 't', machine: 'win', permissionTimeout: 5 }, remoteMgr, () => {});
+    try {
+      for (let i = 0; i < 100 && !fleet.find('win:gg7'); i++) await new Promise((r) => setTimeout(r, 20));
+      let seen: any;
+      fleet.deliverHandler = async (s, msg) => { seen = { key: `${s.machine}:${s.id}`, msg }; return { sent: [{ name: 'a.png', as: 'photo' }], errors: [], notes: [] }; };
+      const r = await remoteMgr.deliver('gg7', { files: ['a.png'] });
+      expect(r.sent).toEqual([{ name: 'a.png', as: 'photo' }]);
+      expect(seen.key).toBe('win:gg7');
+      expect(seen.msg.files[0].path).toBeUndefined();
+      expect(Buffer.from(seen.msg.files[0].data, 'base64').toString()).toBe('hello');
+      // /get on a node: the hub receives the bytes
+      const fetched = await fleet.node('win').fetchFile('gg7', 'a.png');
+      expect(Buffer.from(fetched.file.data!, 'base64').toString()).toBe('hello');
+      await expect(fleet.node('win').fetchFile('gg7', '../nope.png')).rejects.toThrow(/no such file/);
+    } finally {
+      link.close();
+      srv.close();
+    }
+  });
+});
+
+describe('adopting terminal sessions', () => {
+  it('keeps only the flags that describe how Claude runs', async () => {
+    const { keepClaudeArgs } = await import('@cchub/core');
+    expect(keepClaudeArgs(['--permission-mode=bypassPermissions', '--model', 'opus', '-r', 'abc', 'fix the bug', '--settings', 'x.json', '--dangerously-skip-permissions']))
+      .toEqual(['--permission-mode', 'bypassPermissions', '--model', 'opus', '--dangerously-skip-permissions']);
+  });
+
+  it('finds a terminal Claude, stops it and resumes the conversation in tmux', async () => {
+    const { spawn, spawnSync } = await import('node:child_process');
+    const conf = fs.mkdtempSync(path.join(os.tmpdir(), 'cchub-claude-'));
+    const work = fs.mkdtempSync(path.join(os.tmpdir(), 'cchub-work-'));
+    process.env.CLAUDE_CONFIG_DIR = conf;
+    fs.mkdirSync(path.join(conf, 'sessions'));
+    // a fake "claude" process that lives until killed
+    const bin = path.join(conf, 'claude');
+    fs.writeFileSync(bin, 'setInterval(() => {}, 1000);');
+    const child = spawn(process.execPath, [bin, '--model', 'haiku'], { stdio: 'ignore' });
+    const exited = new Promise((r) => child.on('exit', r));
+    const write = (pid: number, sessionId: string, status: string) =>
+      fs.writeFileSync(path.join(conf, 'sessions', `${pid}.json`), JSON.stringify({ pid, sessionId, cwd: work, status, kind: 'interactive', name: 'work-1', startedAt: Date.now() }));
+    write(child.pid!, 'conv-123', 'busy');
+    write(999999, 'conv-dead', 'idle'); // stale file of a process that is gone
+    const m = manager([]);
+    const fake = path.join(conf, 'fake-claude');
+    fs.writeFileSync(fake, '#!/bin/sh\nsleep 30\n', { mode: 0o755 });
+    (m.cfg as any).claudeCommand = fake;
+    try {
+      const ext = m.externals();
+      expect(ext.map((e) => e.sessionId)).toEqual(['conv-123']);
+      expect(ext[0].args).toEqual(['--model', 'haiku']);
+      await expect(m.adopt(undefined, { cwd: work })).rejects.toThrow(/still running/);
+      await expect(m.adopt(String(child.pid), { kill: true })).rejects.toThrow(/middle of a turn/);
+      write(child.pid!, 'conv-123', 'idle');
+      const s = await m.adopt(String(child.pid), { kill: true });
+      await exited;
+      expect(s).toMatchObject({ cwd: work, claudeSessionId: 'conv-123', status: 'starting', project: `ext-${path.basename(work)}` });
+      const cmd = spawnSync('tmux', ['-L', m.cfg.tmuxSocket, 'list-windows', '-a', '-F', '#{window_name}']).stdout.toString();
+      expect(cmd).toContain(`s-${s.id}`);
+      // the conversation is now owned by CCHub: no longer listed as external
+      expect(m.externals()).toEqual([]);
+    } finally {
+      child.kill('SIGKILL');
+      delete process.env.CLAUDE_CONFIG_DIR;
+      spawnSync('tmux', ['-L', m.cfg.tmuxSocket, 'kill-server']);
+    }
+  });
+});

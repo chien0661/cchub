@@ -8,7 +8,8 @@ import type { Session } from '@cchub/core';
 import type { PermissionDecision, SessionManager } from './manager.js';
 import { LocalNode, NODE_METHODS } from './nodes.js';
 import { Peer } from './rpc.js';
-import { PING_MS } from './hub.js';
+import { MAX_PAYLOAD, PING_MS } from './hub.js';
+import { inlineFiles, type DeliveryResult } from './outbox.js';
 
 type Log = (...a: unknown[]) => void;
 
@@ -39,7 +40,7 @@ export function startLink(opts: LinkOptions, mgr: SessionManager, log: Log): Lin
     if (stopped) return;
     const ws = new WebSocket(opts.url, {
       headers: { authorization: `Bearer ${opts.token}`, 'x-cchub-machine': opts.machine },
-      maxPayload: 64 << 20,
+      maxPayload: MAX_PAYLOAD,
       handshakeTimeout: 10_000,
     });
     let watchdog: NodeJS.Timeout | undefined;
@@ -55,7 +56,10 @@ export function startLink(opts: LinkOptions, mgr: SessionManager, log: Log): Lin
       p.handler = async (m, a) => {
         if (m === 'state') return { sessions: mgr.list() };
         if (!(NODE_METHODS as readonly string[]).includes(m)) throw new Error(`unknown method ${m}`);
-        return (local as any)[m](...a);
+        const r = await (local as any)[m](...a);
+        // the hub has no access to this machine's disk: send the bytes
+        if (m === 'fetchFile') return { ...r, file: inlineFiles({ files: [r.file] }).files[0] };
+        return r;
       };
     });
     ws.on('ping', feed);
@@ -80,6 +84,11 @@ export function startLink(opts: LinkOptions, mgr: SessionManager, log: Log): Lin
     return peer.call<PermissionDecision | null>('permission', [s.id, tool, input], (opts.permissionTimeout + 5) * 1000)
       .then((d) => d ?? undefined)
       .catch(() => undefined);
+  };
+
+  mgr.deliverHandler = (s: Session, msg) => {
+    if (!peer) return Promise.reject(new Error('not connected to the hub right now; try again later'));
+    return peer.call<DeliveryResult>('deliver', [s.id, inlineFiles(msg)], 11 * 60_000);
   };
 
   connect();
