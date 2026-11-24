@@ -329,6 +329,8 @@ export interface ExternalSession {
   /** Claude's own status: idle, busy, waiting... */
   status?: string;
   name?: string;
+  /** interactive (a terminal) or bg (a background job of another Claude session). */
+  kind?: string;
   startedAt?: string;
   /** Args worth keeping when it is restarted under CCHub (permission mode, model, extra dirs). */
   args: string[];
@@ -368,14 +370,15 @@ export function externalSessions(ownedClaudeIds: Set<string> = new Set()): Exter
   for (const f of files) {
     const info = readJson<any>(path.join(claudeSessionsDir(), f), null);
     if (!info?.pid || !info.sessionId || !info.cwd) continue;
-    if (info.kind && info.kind !== 'interactive') continue;
+    if (info.kind && info.kind !== 'interactive' && info.kind !== 'bg') continue;
     if (!alive(info.pid) || ownedClaudeIds.has(info.sessionId)) continue;
     let argv: string[] = [];
     try { argv = fs.readFileSync(`/proc/${info.pid}/cmdline`, 'utf8').split('\0').filter(Boolean); } catch { /* not linux */ }
-    if (argv.length && !argv.some((a) => /claude/.test(path.basename(a)))) continue; // pid reused by something else
+    // pid reused by something else? (the native install runs as ~/.local/share/claude/versions/<ver>)
+    if (argv.length && !argv.some((a) => /claude/.test(a))) continue;
     if (argv.some((a) => a === bridgeSettingsFile())) continue; // started by a CCHub daemon
     out.push({
-      pid: info.pid, sessionId: info.sessionId, cwd: info.cwd, status: info.status, name: info.name,
+      pid: info.pid, sessionId: info.sessionId, cwd: info.cwd, status: info.status, name: info.name, kind: info.kind,
       startedAt: info.startedAt ? new Date(info.startedAt).toISOString() : undefined, args: keepClaudeArgs(argv.slice(1)),
     });
   }

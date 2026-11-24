@@ -84,7 +84,7 @@ export class LocalNode implements NodeApi {
     return { file: r.files[0], notes: r.notes };
   }
   async externals() { return this.mgr.externals(); }
-  adopt(ref: string | undefined, opts: AdoptOptions = {}) { return this.mgr.adopt(ref, opts); }
+  adopt(ref: string | undefined, opts: AdoptOptions = {}) { return this.mgr.adopt(ref, { ...opts, whenIdle: false }) as Promise<Session>; }
 }
 
 export class RemoteNode implements NodeApi {
