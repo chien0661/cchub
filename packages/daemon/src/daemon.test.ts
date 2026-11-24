@@ -218,7 +218,10 @@ describe('outbound files', () => {
     m.deliverHandler = async (_s, msg) => { got.push(msg); return { sent: msg.files.map((x) => ({ name: x.name, as: x.kind })), errors: [], notes: [] }; };
     const srv = createServer(cfg, m);
     await new Promise<void>((r) => srv.listen(0, '127.0.0.1', () => r()));
-    const env = { ...process.env, CCHUB_SESSION: 'ff6', CCHUB_TOKEN: cfg.token, CCHUB_PORT: String((srv.address() as any).port) };
+    // scripts read the daemon's token + port from config.json (nothing secret in the environment)
+    const { saveConfig } = await import('@cchub/core');
+    saveConfig({ ...cfg, port: (srv.address() as any).port });
+    const env = { ...process.env, CCHUB_SESSION: 'ff6', CCHUB_TOKEN: '', CCHUB_PORT: '' };
     const runScript = (args: string[]) => new Promise<{ code: number; out: string }>((resolve) => {
       import('node:child_process').then(({ execFile }) => execFile(sendScriptFile(), args, { cwd: dir, env }, (e, stdout, stderr) => resolve({ code: (e as any)?.code ?? 0, out: stdout + stderr })));
     });
@@ -368,5 +371,80 @@ describe('bot command list', () => {
     }
     const listed = new Set(BOT_COMMANDS.map((c) => c.command));
     for (const m of HELP.matchAll(/(?:^|\s)\/([a-z]+)/gm)) expect(listed.has(m[1])).toBe(true);
+  });
+});
+
+describe('session launch', () => {
+  it('passes env (project .env secrets) through a temp file, never the command line', async () => {
+    const { spawnSync } = await import('node:child_process');
+    const { upsertProject, shellQuote } = await import('@cchub/core');
+    expect(shellQuote(`it's`)).toBe(`'it'\\''s'`);
+    const proj = fs.mkdtempSync(path.join(os.tmpdir(), 'cchub-proj-'));
+    fs.writeFileSync(path.join(proj, '.env'), `SECRET_KEY="s3cr3t it's"\n`);
+    upsertProject({ name: 'envtest', path: proj, plugins: [], addedAt: '' });
+    const out = path.join(proj, 'seen.txt');
+    const fake = path.join(proj, 'fake-claude');
+    fs.writeFileSync(fake, `#!/bin/sh\nprintf '%s|%s' "$CCHUB_SESSION" "$SECRET_KEY" > ${out}\nsleep 30\n`, { mode: 0o755 });
+    const m = manager([]);
+    (m.cfg as any).claudeCommand = fake;
+    try {
+      const s = m.create('envtest');
+      for (let i = 0; i < 50 && !fs.existsSync(out); i++) await new Promise((r) => setTimeout(r, 100));
+      expect(fs.readFileSync(out, 'utf8')).toBe(`${s.id}|s3cr3t it's`);
+      const cmdline = spawnSync('tmux', ['-L', m.cfg.tmuxSocket, 'list-windows', '-a', '-F', '#{pane_start_command}']).stdout.toString();
+      expect(cmdline).not.toContain('s3cr3t');
+      expect(fs.readdirSync(path.join(process.env.CCHUB_HOME!, 'run'))).toEqual([]); // sourced and deleted
+    } finally {
+      spawnSync('tmux', ['-L', m.cfg.tmuxSocket, 'kill-server']);
+    }
+  });
+});
+
+describe('telegram formatting', () => {
+  it('turns Markdown into Telegram HTML', async () => {
+    const { mdToTelegramHtml } = await import('./tgformat.js');
+    expect(mdToTelegramHtml('## Kết quả\n**12 passed**, `npm test` <ok> & *done*\n- a [link](https://x.y/?a=1&b=2)'))
+      .toBe('<b>Kết quả</b>\n<b>12 passed</b>, <code>npm test</code> &lt;ok&gt; &amp; <i>done</i>\n• a <a href="https://x.y/?a=1&amp;b=2">link</a>');
+    expect(mdToTelegramHtml('```ts\nconst a = 1 < 2;\n**not bold**\n```')).toBe('<pre><code class="language-ts">const a = 1 &lt; 2;\n**not bold**</code></pre>');
+    expect(mdToTelegramHtml('| Test | Kết quả |\n|---|:--:|\n| login | **pass** |')).toBe('<pre>Test  │ Kết quả\n──────┼────────\nlogin │ pass</pre>');
+    expect(mdToTelegramHtml('> note\n> two')).toBe('<blockquote>note\ntwo</blockquote>');
+    expect(mdToTelegramHtml('a_b_c and 2*3*4')).toBe('a_b_c and 2*3*4');
+  });
+
+  it('chunks Markdown without breaking code fences', async () => {
+    const { chunkMarkdown } = await import('./tgformat.js');
+    const md = ['intro', '```js', ...Array.from({ length: 30 }, (_, i) => `line ${i}`), '```', 'outro'].join('\n');
+    const parts = chunkMarkdown(md, 120);
+    expect(parts.length).toBeGreaterThan(1);
+    for (const p of parts) {
+      expect(p.length).toBeLessThanOrEqual(120);
+      expect((p.match(/^```/gm) ?? []).length % 2).toBe(0); // every chunk has balanced fences
+    }
+    expect(parts.join('\n').replace(/\n```\n```js/g, '')).toBe(md);
+  });
+
+  it('knows which notifications need the user', async () => {
+    const { needsUser } = await import('./manager.js');
+    expect(needsUser('permission_prompt', '')).toBe(true);
+    expect(needsUser('idle_prompt', 'Claude is waiting for your input')).toBe(false);
+    expect(needsUser('peer_message', 'A message from another session needs your approval')).toBe(true);
+    expect(needsUser('something', 'compacted')).toBe(false);
+  });
+});
+
+describe('usage alerts', () => {
+  it('announces each threshold once and a reset afterwards', async () => {
+    const { usageAlerts, formatAlert } = await import('./usage.js');
+    const st: Record<string, number> = {};
+    const at = (p: number) => usageAlerts('zbook', [{ label: 'Session (5h)', percent: p, resetsAt: '2026-11-24T23:30:00Z' }], [80, 95], st).map((a) => `${a.kind}:${a.threshold}`);
+    expect(at(50)).toEqual([]);
+    expect(at(82)).toEqual(['up:80']);
+    expect(at(85)).toEqual([]);
+    expect(at(97)).toEqual(['up:95']);
+    expect(at(99)).toEqual([]);
+    expect(at(3)).toEqual(['reset:0']);
+    expect(at(4)).toEqual([]);
+    const [a] = usageAlerts('win', [{ label: 'Week · all models', percent: 96 }], [80, 95], {});
+    expect(formatAlert(a, true)).toBe('🔴 Week · all models (win) at 96% of the plan limit.');
   });
 });

@@ -12,6 +12,8 @@ export interface TelegramConfig {
   allowedUsers: number[];
   /** Seconds to wait for an Allow/Deny tap before falling back to the terminal prompt. */
   permissionTimeout: number;
+  /** Post in General when a plan limit crosses these percentages (empty = off). Default [80, 95]. */
+  usageAlerts?: number[];
 }
 
 /** This machine accepts node connections (it runs the Telegram bot for all machines). */

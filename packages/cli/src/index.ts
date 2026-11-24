@@ -455,6 +455,15 @@ tg.command('timeout <seconds>').description('How long to wait for Allow/Deny bef
   await restartIfRunning();
 }));
 
+tg.command('usage-alerts <list>').description('Percentages that trigger a usage alert in General, e.g. 80,95 (or "off")').action(act(async (list: string) => {
+  const cfg = hub.loadConfig();
+  const vals = list === 'off' ? [] : list.split(',').map((x) => Number(x.trim())).filter((x) => x > 0 && x <= 100);
+  if (list !== 'off' && !vals.length) throw new Error('give percentages like 80,95 or "off"');
+  cfg.telegram.usageAlerts = vals;
+  hub.saveConfig(cfg);
+  console.log(vals.length ? `usage alerts at ${vals.join('%, ')}%` : 'usage alerts off');
+}));
+
 tg.command('status').action(act(() => {
   const t = hub.loadConfig().telegram;
   console.log(`token:   ${t.token ? 'set' : c.warn('not set (cchub telegram setup <token>)')}`);
