@@ -13,6 +13,8 @@ export interface UsageLimit { label: string; percent: number; resetsAt?: string;
 export interface PlanUsage {
   machine?: string;
   plan?: string;
+  /** Claude account the numbers belong to (e-mail). */
+  account?: string;
   limits: UsageLimit[];
   extra?: string;
   error?: string;
@@ -57,17 +59,25 @@ export function parseUsage(body: any): UsageLimit[] {
   return out;
 }
 
+/** E-mail of the account Claude Code is logged in with (kept in .claude.json next to the config). */
+export function accountEmail(): string | undefined {
+  const dir = process.env.CLAUDE_CONFIG_DIR;
+  const file = dir ? path.join(dir, '.claude.json') : path.join(os.homedir(), '.claude.json');
+  try { return JSON.parse(fs.readFileSync(file, 'utf8')).oauthAccount?.emailAddress || undefined; } catch { return undefined; }
+}
+
 let cache: { at: number; value: PlanUsage } | undefined;
 
 export async function planUsage(maxAgeMs = 60_000): Promise<PlanUsage> {
   if (cache && Date.now() - cache.at < maxAgeMs) return cache.value;
   const fetchedAt = new Date().toISOString();
+  const account = accountEmail();
   let oauth: any;
   try { oauth = JSON.parse(fs.readFileSync(credentialsFile(), 'utf8')).claudeAiOauth; } catch { /* no file */ }
-  if (!oauth?.accessToken) return { limits: [], fetchedAt, error: 'Claude is not logged in with a subscription on this machine (no ~/.claude/.credentials.json)' };
+  if (!oauth?.accessToken) return { account, limits: [], fetchedAt, error: 'Claude is not logged in with a subscription on this machine (no ~/.claude/.credentials.json)' };
   const plan = [oauth.subscriptionType, String(oauth.rateLimitTier ?? '').replace(/^default_claude_/, '')].filter(Boolean).join(' · ') || undefined;
   if (oauth.expiresAt && oauth.expiresAt < Date.now()) {
-    return { plan, limits: [], fetchedAt, error: 'login token expired; it refreshes the next time Claude runs on this machine' };
+    return { plan, account, limits: [], fetchedAt, error: 'login token expired; it refreshes the next time Claude runs on this machine' };
   }
   try {
     const r = await getJson('https://api.anthropic.com/api/oauth/usage', {
@@ -76,14 +86,14 @@ export async function planUsage(maxAgeMs = 60_000): Promise<PlanUsage> {
       'user-agent': 'cchub',
       accept: 'application/json',
     });
-    if (r.status !== 200) return { plan, limits: [], fetchedAt, error: `usage API answered HTTP ${r.status}` };
+    if (r.status !== 200) return { plan, account, limits: [], fetchedAt, error: `usage API answered HTTP ${r.status}` };
     const ex = r.body?.extra_usage;
     const extra = ex?.is_enabled ? `Extra usage: ${ex.used_credits ?? 0}${ex.monthly_limit ? ` / ${ex.monthly_limit}` : ''} ${ex.currency ?? ''}`.trim() : undefined;
-    const value: PlanUsage = { plan, limits: parseUsage(r.body), extra, fetchedAt };
+    const value: PlanUsage = { plan, account, limits: parseUsage(r.body), extra, fetchedAt };
     cache = { at: Date.now(), value };
     return value;
   } catch (e: any) {
-    return { plan, limits: [], fetchedAt, error: `usage API: ${e.message}` };
+    return { plan, account, limits: [], fetchedAt, error: `usage API: ${e.message}` };
   }
 }
 
@@ -138,7 +148,7 @@ export function formatAlert(a: UsageAlert, showMachine: boolean, now = Date.now(
 }
 
 export function formatUsage(u: PlanUsage, now = Date.now()): string {
-  const head = `📊 ${u.machine ? `${u.machine}` : 'Claude usage'}${u.plan ? ` — ${u.plan}` : ''}`;
+  const head = `📊 ${u.machine ? `${u.machine}` : 'Claude usage'}${u.plan ? ` — ${u.plan}` : ''}${u.account ? `\n👤 ${u.account}` : ''}`;
   if (u.error) return `${head}\n❌ ${u.error}`;
   const lines = u.limits.map((l) => {
     const icon = l.severity && l.severity !== 'normal' ? (l.percent >= 100 ? '🔴' : '🟠') : l.percent >= 95 ? '🔴' : l.percent >= 80 ? '🟠' : '🟢';
