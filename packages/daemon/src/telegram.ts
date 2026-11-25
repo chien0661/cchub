@@ -636,7 +636,7 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
       let u: PlanUsage;
       try { u = await n.usage(); } catch { continue; }
       if (u.error) continue;
-      for (const a of usageAlerts(n.machine, u.limits, thresholds, alertState)) {
+      for (const a of usageAlerts(n.machine, u.limits, thresholds, alertState, u.account)) {
         await safe('usage alert', () => bot.api.sendMessage(chat, formatAlert(a, multi()), { disable_notification: a.kind === 'reset' }));
       }
     }
