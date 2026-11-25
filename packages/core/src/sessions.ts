@@ -280,7 +280,8 @@ Do it on your own initiative, without being asked, whenever it lets the user che
 - A demo of a flow or feature: a short screen recording (MP4 or WebM, e.g. Playwright recordVideo; under ~1 min and 50 MB).
 - Test runs: a caption with the result (passed/failed/skipped, names of failing tests) plus the report file (HTML report, JUnit XML, coverage summary, log) when there is one.
 - Charts, generated documents, exports.
-Several files in one call arrive as an album. Use -m alone for a short progress note during a long task. Never send secrets (.env, keys, tokens, credentials).`;
+Several files in one call arrive as an album. Use -m alone for a short progress note during a long task. Never send secrets (.env, keys, tokens, credentials).
+Writing for a phone: keep tables to 2-3 short columns (put long URLs or text in a list instead). The user cannot run \`! <command>\`, answer a sudo/password prompt or use an interactive login from Telegram; when such a step is needed, give the exact command in a code block, say it must be typed in a terminal on this machine, and offer a way that needs no terminal when there is one.`;
 }
 
 /** Hook config passed to Claude with --settings: every event is forwarded to the daemon. */

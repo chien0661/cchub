@@ -25,11 +25,25 @@ export function inline(md: string): string {
 const cellText = (c: string) => c.trim().replace(/\*\*|__|`/g, '').replace(/\[([^\]]+)\]\([^)]+\)/g, '$1');
 const width = (s: string) => [...s].length;
 
+/** Widest table (characters per line) still shown as aligned columns; a phone fits about this much. */
+export const TABLE_MAX_WIDTH = 44;
+
 function table(lines: string[]): string {
-  const rows = lines
+  const raw = lines
     .filter((l) => !(/^[\s|:-]+$/.test(l) && l.includes('-'))) // drop the |---|:--:| separator row
-    .map((l) => l.trim().replace(/^\||\|$/g, '').split('|').map(cellText));
+    .map((l) => l.trim().replace(/^\||\|$/g, '').split('|').map((c) => c.trim()));
+  const rows = raw.map((r) => r.map(cellText));
   const cols = Math.max(...rows.map((r) => r.length));
+  const total = Array.from({ length: cols }, (_, j) => Math.max(...rows.map((r) => width(r[j] ?? '')))).reduce((a, b) => a + b, 0) + 3 * (cols - 1);
+  if (total > TABLE_MAX_WIDTH && raw.length > 1) {
+    // Too wide for a phone: one block per row, first cell as its title, the rest as "Header: value".
+    const [head, ...body] = raw;
+    return body.map((r) => {
+      const lines = [`<b>${inline(r[0] ?? '')}</b>`];
+      for (let j = 1; j < r.length; j++) if (r[j]) lines.push(`${head[j] ? `<i>${inline(head[j])}</i>: ` : ''}${inline(r[j])}`);
+      return lines.join('\n');
+    }).join('\n\n');
+  }
   const w = Array.from({ length: cols }, (_, j) => Math.max(...rows.map((r) => width(r[j] ?? ''))));
   const fmt = (r: string[]) => r.map((c, j) => (c ?? '') + ' '.repeat(w[j] - width(c ?? ''))).join(' │ ').replace(/\s+$/, '');
   const out = rows.map(fmt);

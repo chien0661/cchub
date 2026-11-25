@@ -407,6 +407,8 @@ describe('telegram formatting', () => {
       .toBe('<b>Kết quả</b>\n<b>12 passed</b>, <code>npm test</code> &lt;ok&gt; &amp; <i>done</i>\n• a <a href="https://x.y/?a=1&amp;b=2">link</a>');
     expect(mdToTelegramHtml('```ts\nconst a = 1 < 2;\n**not bold**\n```')).toBe('<pre><code class="language-ts">const a = 1 &lt; 2;\n**not bold**</code></pre>');
     expect(mdToTelegramHtml('| Test | Kết quả |\n|---|:--:|\n| login | **pass** |')).toBe('<pre>Test  │ Kết quả\n──────┼────────\nlogin │ pass</pre>');
+    expect(mdToTelegramHtml('| Link | Nội dung |\n|---|---|\n| http://100.97.29.125:5191/reports-hub.html | Bản vẽ **báo cáo** |\n| http://x:1 | a |'))
+      .toBe('<b>http://100.97.29.125:5191/reports-hub.html</b>\n<i>Nội dung</i>: Bản vẽ <b>báo cáo</b>\n\n<b>http://x:1</b>\n<i>Nội dung</i>: a');
     expect(mdToTelegramHtml('> note\n> two')).toBe('<blockquote>note\ntwo</blockquote>');
     expect(mdToTelegramHtml('a_b_c and 2*3*4')).toBe('a_b_c and 2*3*4');
   });
