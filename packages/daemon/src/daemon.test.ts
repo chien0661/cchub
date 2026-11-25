@@ -449,6 +449,8 @@ describe('usage alerts', () => {
     expect(at(4)).toEqual([]);
     const [a] = usageAlerts('win', [{ label: 'Week · all models', percent: 96 }], [80, 95], {});
     expect(formatAlert(a, true)).toBe('🔴 Week · all models (win) at 96% of the plan limit.');
+    const [b] = usageAlerts('win', [{ label: 'Session (5h)', percent: 84 }], [80, 95], {}, 'me@x.y');
+    expect(formatAlert(b, false)).toBe('🟠 Session (5h) at 84% of the plan limit.\n👤 me@x.y');
   });
 });
 
