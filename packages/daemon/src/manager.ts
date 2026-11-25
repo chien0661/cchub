@@ -232,7 +232,7 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
     if (old.status !== 'exited') throw new HttpError(409, `session ${old.id} is still running`);
     this.tmux.killWindow(old.target);
     const s = launchSession(this.cfg, this.tmux, old.project, { resume: old.claudeSessionId, title: old.title, id: old.id, cwd: old.cwd });
-    const merged: Session = { ...old, target: s.target, status: 'starting', waitingFor: undefined, updatedAt: s.updatedAt };
+    const merged: Session = { ...old, target: s.target, status: 'starting', waitingFor: undefined, lostAt: undefined, updatedAt: s.updatedAt };
     this.sessions.set(old.id, merged);
     this.persist();
     this.emit('session', merged);
@@ -254,7 +254,8 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
       const w = wins.get(s.target.replace(/^=/, ''));
       const gone = !w || w.dead;
       if (gone) {
-        if (s.status !== 'exited') this.update(s, { status: 'exited', waitingFor: undefined });
+        // no SessionEnd hook first: the process was killed (OOM, crash) rather than quit
+        if (s.status !== 'exited') this.update(s, { status: 'exited', waitingFor: undefined, lostAt: new Date().toISOString() });
         continue;
       }
       // Before SessionStart fires Claude may sit on the folder-trust dialog (default answer: No).
@@ -304,7 +305,7 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
         break;
       }
       case 'SessionEnd':
-        this.update(s, { status: 'exited', waitingFor: undefined });
+        this.update(s, { status: 'exited', waitingFor: undefined, lostAt: undefined });
         break;
       case 'PermissionRequest': {
         const what = describeTool(body.tool_name, body.tool_input);

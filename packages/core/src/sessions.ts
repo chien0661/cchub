@@ -30,6 +30,8 @@ export interface Session {
   lastMessage?: string;
   lastPrompt?: string;
   waitingFor?: string;
+  /** Set when the window died without Claude ending the session (killed, e.g. out of memory). */
+  lostAt?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -79,6 +81,13 @@ export class Tmux {
     return out;
   }
 
+  private scopesOk?: boolean;
+  /** Running under systemd (the cchub service) with a working `systemd-run --user --scope`. */
+  scopes(): boolean {
+    this.scopesOk ??= !!process.env.INVOCATION_ID && run('systemd-run', ['--user', '--scope', '--quiet', '--collect', 'true']).code === 0;
+    return this.scopesOk;
+  }
+
   serverRunning(): boolean {
     return this.run('list-sessions').code === 0;
   }
@@ -92,11 +101,14 @@ export class Tmux {
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     const envFile = path.join(dir, `${window}-${crypto.randomBytes(4).toString('hex')}.env`);
     fs.writeFileSync(envFile, Object.entries(env).map(([k, v]) => `export ${k}=${shellQuote(v)}\n`).join(''), { mode: 0o600 });
-    const wrapped = ['sh', '-c', '. "$1"; rm -f "$1"; shift; exec "$@"', 'cchub-launch', envFile, ...command];
+    // Each window in its own systemd scope: under memory pressure systemd-oomd kills the one
+    // heaviest session (with the builds/browsers it started) instead of every session at once.
+    const scoped = this.scopes() ? ['systemd-run', '--user', '--scope', '--quiet', '--collect', `--unit=cchub-${window.replace(/[^A-Za-z0-9_-]/g, '_')}-${crypto.randomBytes(3).toString('hex')}`, '--'] : [];
+    const wrapped = ['sh', '-c', '. "$1"; rm -f "$1"; shift; exec "$@"', 'cchub-launch', envFile, ...scoped, ...command];
     if (!this.hasSession(session)) {
       // First window of a new tmux server: give the server its own systemd scope so sessions do not
       // live in the daemon's cgroup (a stop/crash/OOM of cchub.service cannot take them down).
-      const scope = !this.serverRunning() && process.env.INVOCATION_ID && run('sh', ['-c', 'command -v systemd-run']).code === 0
+      const scope = !this.serverRunning() && this.scopes()
         ? ['systemd-run', '--user', '--scope', '--quiet', '--collect', `--unit=cchub-tmux-${crypto.randomBytes(3).toString('hex')}`]
         : [];
       const args = ['-L', this.socket, 'new-session', '-d', '-s', session, '-n', window, '-c', cwd, '-x', '200', '-y', '50', ...wrapped];
