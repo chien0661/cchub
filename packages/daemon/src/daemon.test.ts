@@ -450,3 +450,35 @@ describe('usage alerts', () => {
     expect(formatAlert(a, true)).toBe('🔴 Week · all models (win) at 96% of the plan limit.');
   });
 });
+
+describe('friendly replies', () => {
+  it('rewrites only long or tabular replies and checks the result', async () => {
+    const { worthRewriting, keepsLinks, rewriteReply, limiter } = await import('./friendly.js');
+    expect(worthRewriting('Done.')).toBe(false);
+    expect(worthRewriting('| a | b |\n|---|---|\n| 1 | 2 |')).toBe(true);
+    expect(worthRewriting('x'.repeat(600))).toBe(true);
+    expect(keepsLinks('see http://a.b/c, ok', 'link: http://a.b/c')).toBe(true);
+    expect(keepsLinks('see http://a.b/c', 'link dropped')).toBe(false);
+
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cchub-friendly-'));
+    const good = path.join(dir, 'good');
+    fs.writeFileSync(good, '#!/bin/sh\necho "Done. Everything passed at http://x.y/r"\n', { mode: 0o755 });
+    const original = `Long story ${'blah '.repeat(150)} at http://x.y/r`;
+    expect(await rewriteReply(original, { command: good, model: 'haiku' })).toBe('Done. Everything passed at http://x.y/r');
+    const lossy = path.join(dir, 'lossy');
+    fs.writeFileSync(lossy, '#!/bin/sh\necho "Done. Everything passed, no link here"\n', { mode: 0o755 });
+    expect(await rewriteReply(original, { command: lossy, model: 'haiku' })).toBeUndefined();
+    const failing = path.join(dir, 'failing');
+    fs.writeFileSync(failing, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+    expect(await rewriteReply(original, { command: failing, model: 'haiku' })).toBeUndefined();
+    expect(await rewriteReply(original, { command: path.join(dir, 'missing'), model: 'haiku' })).toBeUndefined();
+    const slow = path.join(dir, 'slow');
+    fs.writeFileSync(slow, '#!/bin/sh\nsleep 5\necho late\n', { mode: 0o755 });
+    expect(await rewriteReply(original, { command: slow, model: 'haiku', timeoutMs: 300 })).toBeUndefined();
+
+    const run = limiter(1);
+    const order: number[] = [];
+    await Promise.all([1, 2, 3].map((n) => run(async () => { order.push(n); await new Promise((r) => setTimeout(r, 20)); order.push(-n); })));
+    expect(order).toEqual([1, -1, 2, -2, 3, -3]);
+  });
+});

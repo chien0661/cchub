@@ -14,6 +14,8 @@ export interface TelegramConfig {
   permissionTimeout: number;
   /** Post in General when a plan limit crosses these percentages (empty = off). Default [80, 95]. */
   usageAlerts?: number[];
+  /** Model that rewrites long replies for the phone (/friendly). Default "haiku". */
+  friendlyModel?: string;
 }
 
 /** This machine accepts node connections (it runs the Telegram bot for all machines). */

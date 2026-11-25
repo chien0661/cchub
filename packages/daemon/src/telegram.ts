@@ -17,11 +17,18 @@ import { describeTool, needsUser, TRUST_MSG, type PermissionDecision } from './m
 import { keyOf, splitKey, type Fleet, type FSession, type NodeApi, type ProjectInfo } from './nodes.js';
 import { chunkMarkdown, mdToTelegramHtml } from './tgformat.js';
 import { formatAlert, formatUsage, usageAlerts, type PlanUsage } from './usage.js';
+import { limiter, rewriteReply, worthRewriting } from './friendly.js';
 import { MAX_CAPTION, planDelivery, type DeliveryResult, type OutFile, type OutKind, type OutMessage } from './outbox.js';
 
 type Log = (...a: unknown[]) => void;
 
-interface TgState { topics: Record<string, number> }
+interface TgState {
+  topics: Record<string, number>;
+  /** Rewrite long replies for the phone (default on). */
+  friendly?: boolean;
+  /** Session keys whose replies are posted as written. */
+  plain?: string[];
+}
 const stateFile = () => path.join(paths.home, 'telegram.json');
 /** Topic keys are "<machine>:<id>"; older state used bare ids for this machine. */
 function loadState(localMachine: string): TgState {
@@ -82,6 +89,7 @@ export const BOT_COMMANDS = [
   { command: 'esc', description: 'Interrupt Claude (Esc)' },
   { command: 'keys', description: 'Send keys: /keys Down Enter' },
   { command: 'get', description: 'Send me a file: /get <path> [doc]' },
+  { command: 'friendly', description: 'Easy-to-read replies on/off (here or everywhere)' },
   { command: 'trust', description: 'Answer Yes to "trust this folder"' },
   { command: 'resume', description: 'Restart an exited session' },
   { command: 'kill', description: 'End this session' },
@@ -181,20 +189,22 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
     return safe('send', () => bot.api.sendMessage(chat, text, { message_thread_id: thread, ...extra } as any));
   }
 
-  async function postLong(s: FSession, text: string, prefix = '', extra: Record<string, unknown> = {}) {
+  /** `last` (e.g. buttons) goes on the final message only. */
+  async function postLong(s: FSession, text: string, prefix = '', extra: Record<string, unknown> = {}, last: Record<string, unknown> = {}) {
     const chat = chatId();
     const thread = state.topics[keyOf(s)];
     if (!chat || !thread) return;
     if (text.length > MAX * 4) {
-      await safe('document', () => bot.api.sendDocument(chat, new InputFile(Buffer.from(text), `reply-${s.id}.md`), { message_thread_id: thread, caption: `${prefix}(long reply attached)` }));
+      await safe('document', () => bot.api.sendDocument(chat, new InputFile(Buffer.from(text), `reply-${s.id}.md`), { message_thread_id: thread, caption: `${prefix}(long reply attached)`, ...last }));
       return;
     }
     // Markdown -> Telegram HTML; if Telegram rejects the HTML, the same part goes out as plain text
     const parts = chunkMarkdown(text, MAX);
     for (let i = 0; i < parts.length; i++) {
       const head = i === 0 ? prefix : '';
-      const ok = await sendToSession(s, head + mdToTelegramHtml(parts[i]), { ...extra, parse_mode: 'HTML', link_preview_options: { is_disabled: true } });
-      if (!ok) await sendToSession(s, head + parts[i], extra);
+      const opts = i === parts.length - 1 ? { ...extra, ...last } : extra;
+      const ok = await sendToSession(s, head + mdToTelegramHtml(parts[i]), { ...opts, parse_mode: 'HTML', link_preview_options: { is_disabled: true } });
+      if (!ok) await sendToSession(s, head + parts[i], opts);
     }
   }
 
@@ -269,8 +279,35 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
     progress.delete(keyOf(s));
     const chat = chatId();
     if (p?.messageId && chat) void safe('delete progress', () => bot.api.deleteMessage(chat, p.messageId!));
-    void postLong(s, text, '🤖 ');
+    // one chain per session so a quick reply never overtakes one being rewritten
+    const key = keyOf(s);
+    const next = (replyChain.get(key) ?? Promise.resolve()).then(() => postReply(s, text)).catch((e) => log('telegram reply:', e.message));
+    replyChain.set(key, next);
+    void next.then(() => { if (replyChain.get(key) === next) replyChain.delete(key); });
   });
+
+  // ---------- friendly replies: a small Claude rewrites long replies for the phone ----------
+  const replyChain = new Map<string, Promise<void>>();
+  const originals = new Map<string, { key: string; text: string }>();
+  const rewriteSlot = limiter(2);
+  const friendlyOn = (s: FSession) => state.friendly !== false && !state.plain?.includes(keyOf(s));
+  async function postReply(s: FSession, text: string): Promise<void> {
+    if (!friendlyOn(s) || !worthRewriting(text)) return postLong(s, text, '🤖 ');
+    const chat = chatId();
+    const thread = state.topics[keyOf(s)];
+    const typing = () => { if (chat && thread) void bot.api.sendChatAction(chat, 'typing', { message_thread_id: thread }).catch(() => {}); };
+    typing();
+    const tick = setInterval(typing, 4500);
+    let r: string | undefined;
+    try {
+      r = await rewriteSlot(() => rewriteReply(text, { command: cfg.claudeCommand, model: cfg.telegram.friendlyModel ?? 'haiku' }));
+    } finally { clearInterval(tick); }
+    if (!r) { log(`friendly rewrite skipped for ${keyOf(s)}; posting the original`); return postLong(s, text, '🤖 '); }
+    const id = crypto.randomBytes(5).toString('hex');
+    originals.set(id, { key: keyOf(s), text });
+    if (originals.size > 300) originals.delete(originals.keys().next().value!);
+    await postLong(s, r, '🤖 ', {}, { reply_markup: new InlineKeyboard().text('📄 Full reply', `raw:${id}`) });
+  }
   /** Buttons to answer a terminal dialog from the phone (same callbacks as /menu). */
   const dialogKeys = () => new InlineKeyboard()
     .text('🖥 Screen', 'm:screen').text('↵ Enter', 'k:Enter').text('⎋ Esc', 'k:Escape').row()
@@ -609,6 +646,25 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
   usageTimer.unref();
   setTimeout(() => void usageAlertTick().catch(() => {}), 60_000).unref();
 
+  cmd('friendly', async (ctx) => {
+    const arg = String(ctx.match ?? '').trim().toLowerCase();
+    const want = arg === 'on' ? true : arg === 'off' ? false : undefined;
+    const s = inSession(ctx);
+    if (s) {
+      const key = keyOf(s);
+      const on = want ?? !friendlyOn(s);
+      state.plain = (state.plain ?? []).filter((k) => k !== key);
+      if (!on) state.plain.push(key);
+      else if (state.friendly === false) return ctx.reply('Easy-to-read replies are off everywhere; turn them on with /friendly on in General.');
+      saveState(state);
+      return ctx.reply(on ? '✨ Long replies in this topic are rewritten to be easy to read (📄 Full reply shows the original).' : '📝 Replies in this topic are posted exactly as Claude wrote them.');
+    }
+    const on = want ?? state.friendly === false;
+    state.friendly = on;
+    saveState(state);
+    return ctx.reply(on ? '✨ Long replies are rewritten to be easy to read in every topic (/friendly off inside a topic to skip it).' : '📝 Replies are posted exactly as Claude wrote them, everywhere.');
+  });
+
   cmd('usage', async (ctx) => {
     const list = nodes().filter((n) => n.online);
     const results = await Promise.all(list.map(async (n): Promise<PlanUsage> => {
@@ -671,7 +727,8 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
         .text('📎 Get file', 'm:get').text('⌨ Keys', 'm:keys').row()
         .text('↵ Enter', 'k:Enter').text('↑', 'k:Up').text('↓', 'k:Down').text('1', 'k:1').text('2', 'k:2').text('3', 'k:3').row()
         .text('▶️ Resume', 'm:resume').text('🛑 Kill', 'm:killask').row()
-        .text('📊 Usage', 'm:usage').text('📋 All sessions', 'm:sessions');
+        .text(friendlyOn(s) ? '📝 Plain replies' : '✨ Easy replies', 'm:friendly')
+        .text('📊 Usage', 'm:usage').row().text('📋 All sessions', 'm:sessions');
       return { text: `${ICON[s.status]} ${s.project} · ${s.title} (${s.id}${label(s) ? ` on ${s.machine}` : ''}) — ${s.status}${s.waitingFor ? `\n⚠ ${s.waitingFor}` : ''}\nType normally to talk to Claude.`, kb };
     }
     kb.text('📋 Sessions', 'm:sessions').text('➕ New session', 'm:newpick').row()
@@ -728,6 +785,14 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
       if (kind === 'm') {
         await ctx.answerCallbackQuery();
         await runMenu(ctx, rest);
+        return;
+      }
+      if (kind === 'raw') {
+        const o = originals.get(rest);
+        const s = o && fleet.find(o.key);
+        if (!o || !s) return ctx.answerCallbackQuery({ text: 'Original no longer available' });
+        await ctx.answerCallbackQuery();
+        await postLong(s, o.text, '📄 ');
         return;
       }
       if (kind === 'k') {

@@ -117,6 +117,7 @@ Trong group:
 - Câu trả lời của Claude được đổi từ Markdown sang định dạng của Telegram: in đậm, khối code, link, bảng căn cột. Nếu Telegram không nhận định dạng thì gửi lại dạng chữ thường.
 - Khi Claude dừng ở một hộp thoại trong terminal (xin quyền, câu hỏi, tin nhắn từ session khác chờ duyệt...), bot gửi thông báo kèm nút Screen / Enter / Esc / ↑ ↓ / 1 2 3 để trả lời từ điện thoại.
 - Cảnh báo usage: khi một hạn mức vượt 80% hoặc 95% bot nhắn vào General, và báo lại khi đã reset. Đổi mức: `cchub telegram usage-alerts 70,90`, tắt: `cchub telegram usage-alerts off`.
+- Câu trả lời dễ đọc: câu trả lời dài (từ 500 ký tự hoặc có bảng) được một Claude nhỏ (Haiku, chạy `claude -p` không công cụ) viết lại cho dễ đọc trên điện thoại: một dòng kết quả, các ý chính, và mục "👉" gom những gì cần anh trả lời. Nút "📄 Full reply" hiện bản gốc. Nếu viết lại lỗi, quá 60 giây hoặc làm mất link thì gửi bản gốc. `/friendly` trong một topic bật/tắt cho session đó, trong General bật/tắt cho tất cả. Đổi model: `friendlyModel` trong mục `telegram` của `~/.cchub/config.json`. Mỗi lần viết lại tính vào usage của gói (rất ít).
 - Chỉ user trong allowlist mới điều khiển được bot. Token lưu ở `~/.cchub/config.json` (quyền 600).
 
 ### Claude chủ động gửi ảnh, video, kết quả test
