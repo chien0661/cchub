@@ -358,6 +358,7 @@ describe('usage', () => {
     // older API shape
     expect(parseUsage({ five_hour: { utilization: 10, resets_at: null }, seven_day: { utilization: 3 } }).map((l) => l.percent)).toEqual([10, 3]);
     expect(formatUsage({ limits: [], error: 'boom', fetchedAt: '' })).toContain('❌ boom');
+    expect(formatUsage({ plan: 'max', account: 'me@x.y', limits: [], fetchedAt: '' }).split('\n').slice(0, 2)).toEqual(['📊 Claude usage — max', '👤 me@x.y']);
   });
 });
 
