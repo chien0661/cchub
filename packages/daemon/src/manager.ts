@@ -1,6 +1,6 @@
 import { EventEmitter } from 'node:events';
 import {
-  Tmux, launchSession, loadSessions, saveSessions, removeWorktree, findProject, externalSessions, stopProcess, projectForDir, isDir,
+  Tmux, launchSession, loadSessions, saveSessions, removeWorktree, findProject, externalSessions, stopProcess, projectForDir, isDir, conversationCwd,
   type HubConfig, type Session, type NewSessionOptions, type ExternalSession,
 } from '@cchub/core';
 import { prepareFiles, type DeliveryResult, type OutMessage } from './outbox.js';
@@ -126,8 +126,13 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
     if (ref) {
       target = ext.find((e) => String(e.pid) === ref || e.sessionId === ref || e.sessionId.startsWith(ref));
       if (!target) {
-        if (!cwd || /^\d+$/.test(ref)) throw new HttpError(404, `no running Claude session ${ref} outside CCHub (cchub adopt -l)`);
-        resume = ref; // a conversation that is no longer running: just resume it in cwd
+        if (/^\d+$/.test(ref)) throw new HttpError(404, `no running Claude session ${ref} outside CCHub (cchub adopt -l)`);
+        // a conversation that is no longer running: resume it in the folder it was started in
+        // (Claude only finds a conversation from that folder), else in the given folder
+        const own = conversationCwd(ref);
+        if (!own && !cwd) throw new HttpError(404, `no running Claude session ${ref} outside CCHub (cchub adopt -l)`);
+        if (own && isDir(own)) cwd = own;
+        resume = ref;
       }
     } else {
       if (!cwd) throw new HttpError(400, 'give a pid / session id, or a folder');

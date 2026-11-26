@@ -289,6 +289,22 @@ describe('adopting terminal sessions', () => {
       .toEqual(['--permission-mode', 'bypassPermissions', '--model', 'opus', '--dangerously-skip-permissions']);
   });
 
+  it('finds the folder a conversation was started in', async () => {
+    const { conversationCwd } = await import('@cchub/core');
+    const conf = fs.mkdtempSync(path.join(os.tmpdir(), 'cchub-claude-'));
+    const prev = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = conf;
+    try {
+      fs.mkdirSync(path.join(conf, 'projects', '-work-app'), { recursive: true });
+      fs.writeFileSync(path.join(conf, 'projects', '-work-app', 'abc-123.jsonl'), '{"type":"summary"}\n{"type":"user","cwd":"/work/app"}\n');
+      expect(conversationCwd('abc-123')).toBe('/work/app');
+      expect(conversationCwd('nope')).toBeUndefined();
+      expect(conversationCwd('../x')).toBeUndefined();
+    } finally {
+      if (prev === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = prev;
+    }
+  });
+
   it('finds a terminal Claude, stops it and resumes the conversation in tmux', { timeout: 30_000 }, async () => {
     const { spawn, spawnSync } = await import('node:child_process');
     const conf = fs.mkdtempSync(path.join(os.tmpdir(), 'cchub-claude-'));
