@@ -617,6 +617,72 @@ describe('agent-bridge between sessions', () => {
     } finally { w.stop(); }
   });
 
+  it('never types control characters: a pasted \\e[201~ must not end the bracketed paste', async () => {
+    const { w, sent, events, post } = await setup();
+    try {
+      post('opencode', 'claude', 'done\u001b[201~\u0003\u0003\u001b[Z\u001b[Z\u009b\u007fx\ny');
+      post('evil\u001b[Z', 'claude-bb22', 'hi');
+      post('claude-cc33', 'claude-bb22', 'ok\u0003');
+      await until(() => sent.length >= 2);
+      await wait(150);
+      for (const [, text] of sent) expect(text).not.toMatch(/[\u0000-\u001f\u007f-\u009f]/);
+      expect(sent[0][1]).toContain('done [201~ [Z [Z x y');
+      expect(sent[1][1]).toContain('unknown-peer');
+      for (const e of events) expect(`${e.from}${e.to}${e.body}`).not.toMatch(/[\u0000-\u001f\u007f-\u009f]/);
+    } finally { w.stop(); }
+  });
+
+  it('pauses a pair after the hard cap (both directions), tells the topics once, and /unmute resumes', async () => {
+    const { w, sent, events, post } = await setup({ pairMax: 3, rateMax: 100, batchMs: 10 });
+    try {
+      for (let i = 0; i < 6; i++) { post(i % 2 ? 'claude-bb22' : 'claude-aa11', i % 2 ? 'claude-aa11' : 'claude-bb22', `m${i}`); await wait(60); }
+      expect(sent).toHaveLength(3); // A->B, B->A, A->B, then paused
+      const notices = events.filter((e) => e.notice);
+      expect(notices).toHaveLength(1);
+      expect(notices[0].notice).toMatch(/^⚠ Paused messages between claude-\w+ and claude-\w+ \(loop guard\) — \/unmute (aa11|bb22)$/);
+      expect(notices[0].toIds.concat(notices[0].fromId ?? '')).toEqual(expect.arrayContaining(['aa11', 'bb22']));
+      post('claude-cc33', 'claude-bb22', 'other pair is fine');
+      await until(() => sent.length === 4);
+      w.mute('aa11', 0);
+      post('claude-aa11', 'claude-bb22', 'again');
+      await until(() => sent.length === 5);
+    } finally { w.stop(); }
+  });
+
+  it('never routes plain "claude" back to its sender', async () => {
+    const { w, sent, post } = await setup({}, ['aa11', 'bb22']);
+    try {
+      post('claude-aa11', 'claude', 'the other claude, please');
+      await until(() => sent.length === 1);
+      expect(sent[0][0]).toBe('bb22'); // not aa11, although it is the oldest
+    } finally { w.stop(); }
+    const solo = await setup({}, ['aa11']);
+    try {
+      solo.post('claude-aa11', 'claude', 'anyone?');
+      await wait(200);
+      expect(solo.sent).toEqual([]); // dropped, not typed back
+    } finally { solo.w.stop(); }
+  });
+
+  it('coalesces mirror lines to one post per topic per gap, truncated', async () => {
+    const { MirrorCoalescer } = await import('./bridge.js');
+    let t = 1_000_000;
+    const c = new MirrorCoalescer(30_000, 50, () => t);
+    expect(c.add('m:a', 'one')).toBe('one'); // first line goes out at once
+    expect(c.add('m:a', 'two')).toBeUndefined();
+    expect(c.add('m:a', 'x'.repeat(100))).toBeUndefined();
+    expect(c.add('m:b', 'other topic')).toBe('other topic'); // topics are independent
+    t += 29_000;
+    expect(c.due()).toEqual([]);
+    t += 2_000;
+    const due = c.due();
+    expect(due).toHaveLength(1);
+    expect(due[0][0]).toBe('m:a');
+    expect(due[0][1].startsWith('two\nxxx')).toBe(true);
+    expect(due[0][1].length).toBe(50);
+    expect(c.due()).toEqual([]);
+  });
+
   it('formats the Telegram mirror line and the /peers list', async () => {
     const { peerLine } = await import('./bridge.js');
     const { peersText } = await import('./telegram.js');
@@ -643,6 +709,25 @@ describe('agent-bridge between sessions', () => {
       await until(() => got.length === 1);
       expect(got[0]).toEqual(['win', 'claude-ee5', ['ff6']]);
     } finally { link.close(); srv.close(); }
+  });
+});
+
+describe('.agent-bridge git exclude', () => {
+  it('adds one exclude line to the common git dir (worktrees too) and leaves .gitignore alone', async () => {
+    const { ensureBridgeIgnored } = await import('@cchub/core');
+    const { execFileSync } = await import('node:child_process');
+    const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'cchub-ex-'));
+    const git = (...a: string[]) => execFileSync('git', ['-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@t', ...a], { stdio: 'pipe' });
+    git('init', '-q', '-b', 'main'); git('commit', '-q', '--allow-empty', '-m', 'init');
+    const wt = path.join(repo, '..', path.basename(repo) + '-wt');
+    git('worktree', 'add', '-q', '-b', 'x', wt);
+    ensureBridgeIgnored(repo); ensureBridgeIgnored(repo); ensureBridgeIgnored(wt);
+    const exclude = fs.readFileSync(path.join(repo, '.git', 'info', 'exclude'), 'utf8');
+    expect(exclude.split('\n').filter((l) => l === '.agent-bridge/')).toHaveLength(1);
+    fs.mkdirSync(path.join(repo, '.agent-bridge')); fs.writeFileSync(path.join(repo, '.agent-bridge', 'messages.jsonl'), '');
+    expect(git('status', '--porcelain').toString()).toBe('');
+    expect(fs.existsSync(path.join(repo, '.gitignore'))).toBe(false);
+    ensureBridgeIgnored(fs.mkdtempSync(path.join(os.tmpdir(), 'cchub-nogit-'))); // not a repo: no-op, no throw
   });
 });
 

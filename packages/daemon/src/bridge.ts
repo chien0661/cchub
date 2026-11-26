@@ -9,7 +9,7 @@ import fs from 'node:fs';
 import { bridgeName, isBroadcast, mailboxFile, mailboxSize, readMailbox, readPeers, sessionIdOfPeer, sessionRoot, type BridgeMessage, type Session } from '@cchub/core';
 
 /** A message between sessions, for Telegram: ids are CCHub session ids on this machine. */
-export interface PeerMessage { from: string; to: string; body: string; project: string; fromId?: string; toIds: string[] }
+export interface PeerMessage { from: string; to: string; body: string; project: string; fromId?: string; toIds: string[]; /** Set for a loop-guard notice: shown as is, in the topics of `fromId` and `toIds`. */ notice?: string }
 
 export interface PeerInfo { name: string; id?: string; project: string; title?: string; status?: Session['status']; label?: string; alive: boolean; muted?: boolean }
 
@@ -28,13 +28,25 @@ export interface BridgeOptions {
   /** At most `rateMax` nudges per sender -> recipient pair per `rateWindowMs`: a ping-pong loop ends here. */
   rateMax: number;
   rateWindowMs: number;
+  /** Hard cap per pair of peers, both directions together; at the cap the pair is paused until a human unmutes. */
+  pairMax: number;
+  pairWindowMs: number;
 }
-const DEFAULTS: BridgeOptions = { batchMs: 3000, pollMs: 2000, rateMax: 6, rateWindowMs: 10 * 60_000 };
+const DEFAULTS: BridgeOptions = { batchMs: 3000, pollMs: 2000, rateMax: 6, rateWindowMs: 10 * 60_000, pairMax: 20, pairWindowMs: 60 * 60_000 };
 
 interface Root { dir: string; file: string; offset: number; watcher?: fs.FSWatcher }
 interface Queued { from: string; to: string; body: string }
 
-const oneLine = (s: string, n: number) => { const t = s.replace(/\s+/g, ' ').trim(); return t.length > n ? t.slice(0, n - 1) + '…' : t; };
+/**
+ * Everything typed into a session passes through here. C0/C1 controls (ESC, DEL, \x9b, ...) are removed:
+ * tmux pastes the text raw, so an embedded \e[201~ would end the bracketed paste and the rest would
+ * arrive as keystrokes (Ctrl-C, Shift+Tab...).
+ */
+// eslint-disable-next-line no-control-regex
+const CTRL = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g;
+export const oneLine = (s: string, n: number) => { const t = String(s).replace(CTRL, ' ').replace(/\s+/g, ' ').trim(); return t.length > n ? t.slice(0, n - 1) + '…' : t; };
+/** Peer names are [a-z0-9_-]; anything else (hand-written mailbox lines) is not echoed. */
+export const safeName = (s: string) => (/^([a-z0-9_-]{1,64}|\*)$/i.test(String(s)) ? String(s) : 'unknown-peer');
 
 /**
  * Text typed into the recipient. Mail addressed to plain "claude" (from opencode) is not in a
@@ -44,14 +56,14 @@ export function nudgeText(msgs: Queued[]): string {
   const direct = msgs.filter((m) => m.to !== 'claude');
   const legacy = msgs.filter((m) => m.to === 'claude');
   const parts: string[] = [];
-  if (direct.length) parts.push(`${direct.length} new message(s) from ${[...new Set(direct.map((m) => m.from))].join(', ')} — call read_inbox`);
-  for (const m of legacy.slice(0, 3)) parts.push(`message from ${m.from} (sent to "claude", not in your inbox): ${oneLine(m.body, 300)}`);
+  if (direct.length) parts.push(`${direct.length} new message(s) from ${[...new Set(direct.map((m) => safeName(m.from)))].join(', ')} — call read_inbox`);
+  for (const m of legacy.slice(0, 3)) parts.push(`message from ${safeName(m.from)} (sent to "claude", not in your inbox): ${oneLine(m.body, 300)}`);
   if (legacy.length > 3) parts.push(`(+${legacy.length - 3} more from the same peer)`);
   return `[agent-bridge] ${parts.join(' | ')}`;
 }
 
 /** Mirror line for Telegram. */
-export const peerLine = (m: Pick<PeerMessage, 'from' | 'to' | 'body'>) => `↔️ ${m.from} → ${m.to}: ${oneLine(m.body, 300)}`;
+export const peerLine = (m: Pick<PeerMessage, 'from' | 'to' | 'body'>) => `↔️ ${safeName(m.from)} → ${safeName(m.to)}: ${oneLine(m.body, 300)}`;
 
 export class BridgeWatcher extends EventEmitter<{ 'peer-message': [PeerMessage] }> {
   private roots = new Map<string, Root>();
@@ -61,6 +73,9 @@ export class BridgeWatcher extends EventEmitter<{ 'peer-message': [PeerMessage] 
   private held = new Set<string>();
   private sent = new Map<string, number[]>();
   private muted = new Map<string, number>();
+  private pairSent = new Map<string, number[]>();
+  /** Paused pairs ("a|b" sorted peer names): the loop guard tripped. */
+  private paused = new Set<string>();
   private poller?: NodeJS.Timeout;
   private started = false;
   readonly opts: BridgeOptions;
@@ -100,6 +115,9 @@ export class BridgeWatcher extends EventEmitter<{ 'peer-message': [PeerMessage] 
     }
     if (this.roots.size && !this.poller) { this.poller = setInterval(() => this.poll(), this.opts.pollMs); this.poller.unref(); }
     if (!this.roots.size && this.poller) { clearInterval(this.poller); this.poller = undefined; }
+    const liveIds = new Set(this.live().map((s) => s.id));
+    for (const k of this.sent.keys()) if (!liveIds.has(k.slice(k.indexOf('>') + 1))) this.sent.delete(k);
+    for (const id of this.muted.keys()) if (!liveIds.has(id)) this.muted.delete(id);
     for (const id of [...this.held]) this.flush(id);
   }
 
@@ -131,10 +149,11 @@ export class BridgeWatcher extends EventEmitter<{ 'peer-message': [PeerMessage] 
     const sender = here.find((s) => bridgeName(s.id) === from);
     let rcpt: Session[] = [];
     if (isBroadcast(to)) rcpt = live.filter((s) => s.id !== sender?.id);
-    else if (to === 'claude') rcpt = live.slice().sort((a, b) => a.createdAt.localeCompare(b.createdAt)).slice(0, 1); // opencode -> oldest session
+    else if (to === 'claude') rcpt = live.filter((x) => x.id !== sender?.id).sort((a, b) => a.createdAt.localeCompare(b.createdAt)).slice(0, 1); // opencode -> oldest session
     else { const id = sessionIdOfPeer(to); rcpt = live.filter((s) => s.id.toLowerCase() === id); }
+    if (to === 'claude' && !rcpt.length) this.log(`dropped ${m.id}: ${m.from} -> claude, no other live session`);
     if (!sender && !rcpt.length) return; // not ours (opencode <-> opencode)
-    this.emit('peer-message', { from: m.from, to: m.to, body: String(m.body).slice(0, 300), project: (sender ?? rcpt[0]).project, fromId: sender?.id, toIds: rcpt.map((s) => s.id) });
+    this.emit('peer-message', { from: safeName(m.from), to: safeName(m.to), body: oneLine(m.body, 300), project: (sender ?? rcpt[0]).project, fromId: sender?.id, toIds: rcpt.map((s) => s.id) });
     for (const s of rcpt) this.enqueue(s, { from: m.from, to, body: m.body });
   }
 
@@ -159,14 +178,31 @@ export class BridgeWatcher extends EventEmitter<{ 'peer-message': [PeerMessage] 
     const now = Date.now();
     const ok: Queued[] = [];
     for (const from of new Set(msgs.map((m) => m.from))) {
+      const pair = [from, bridgeName(id)].sort().join('|');
+      if (this.paused.has(pair)) { this.log(`paused pair ${pair}: dropped nudge`); continue; }
+      const pairStamps = (this.pairSent.get(pair) ?? []).filter((t) => now - t < this.opts.pairWindowMs);
+      if (pairStamps.length >= this.opts.pairMax) { this.pause(pair, from, s); continue; }
       const key = `${from}>${id}`;
       const stamps = (this.sent.get(key) ?? []).filter((t) => now - t < this.opts.rateWindowMs);
       if (stamps.length >= this.opts.rateMax) { this.log(`rate limit ${key}: ${stamps.length} nudges in ${this.opts.rateWindowMs / 60000} min, dropped`); this.sent.set(key, stamps); continue; }
       this.sent.set(key, [...stamps, now]);
+      this.pairSent.set(pair, [...pairStamps, now]);
       ok.push(...msgs.filter((m) => m.from === from));
     }
     if (!ok.length) return;
     this.deps.send(s, nudgeText(ok)).catch((e) => this.log(`nudge to ${id} failed: ${e.message}`));
+  }
+
+  /** Loop guard tripped: stop nudging the pair and tell the project's topics once. */
+  private pause(pair: string, from: string, to: Session): void {
+    this.paused.add(pair);
+    this.pairSent.delete(pair);
+    this.log(`loop guard: ${pair} paused after ${this.opts.pairMax} nudges in ${this.opts.pairWindowMs / 60000} min`);
+    const dir = sessionRoot(to);
+    const peers = this.live().filter((x) => sessionRoot(x) === dir).map((x) => x.id);
+    const fromId = sessionIdOfPeer(from);
+    this.emit('peer-message', { from: safeName(from), to: bridgeName(to.id), body: '', project: to.project, fromId: peers.includes(fromId ?? '') ? fromId : undefined, toIds: peers.filter((i) => i !== fromId),
+      notice: `⚠ Paused messages between ${safeName(from)} and ${bridgeName(to.id)} (loop guard) — /unmute ${to.id}` });
   }
 
   private isMuted(id: string): boolean {
@@ -176,9 +212,14 @@ export class BridgeWatcher extends EventEmitter<{ 'peer-message': [PeerMessage] 
     return false;
   }
 
-  /** No nudges to the session for `minutes` (0 = unmute). Mail stays in its inbox. */
+  /** No nudges to the session for `minutes` (0 = unmute, and resume pairs paused by the loop guard). Mail stays in its inbox. */
   mute(id: string, minutes: number): { id: string; until?: string } {
-    if (!(minutes > 0)) { this.muted.delete(id); return { id }; }
+    if (!(minutes > 0)) {
+      this.muted.delete(id);
+      const me = bridgeName(id);
+      for (const p of [...this.paused]) if (p.split('|').includes(me)) { this.paused.delete(p); this.pairSent.delete(p); }
+      return { id };
+    }
     const until = Date.now() + minutes * 60_000;
     this.muted.set(id, until);
     return { id, until: new Date(until).toISOString() };
@@ -200,5 +241,36 @@ export class BridgeWatcher extends EventEmitter<{ 'peer-message': [PeerMessage] 
       }
     }
     return out;
+  }
+}
+
+/**
+ * Joins mirror lines per Telegram topic into at most one post per `gapMs`, so a chatty exchange
+ * cannot use up the group's message budget that replies and permission prompts need.
+ */
+export class MirrorCoalescer {
+  private topics = new Map<string, { last: number; lines: string[] }>();
+  constructor(private gapMs = 30_000, private maxChars = 1000, private now: () => number = Date.now) {}
+
+  /** Queue a line; returns the text to post now when the topic's gap has passed. */
+  add(key: string, line: string): string | undefined {
+    const t = this.topics.get(key) ?? { last: -Infinity, lines: [] };
+    t.lines.push(line);
+    this.topics.set(key, t);
+    return this.now() - t.last >= this.gapMs ? this.take(key, t) : undefined;
+  }
+
+  /** Posts whose gap has passed since they were queued. */
+  due(): [string, string][] {
+    const out: [string, string][] = [];
+    for (const [key, t] of this.topics) if (t.lines.length && this.now() - t.last >= this.gapMs) out.push([key, this.take(key, t)]);
+    return out;
+  }
+
+  private take(key: string, t: { last: number; lines: string[] }): string {
+    const text = t.lines.join('\n');
+    t.lines = [];
+    t.last = this.now();
+    return text.length > this.maxChars ? text.slice(0, this.maxChars - 1) + '…' : text;
   }
 }

@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { paths } from './paths.js';
 import { readJson, writeJson } from './fsutil.js';
+import { run } from './exec.js';
 import { findProject } from './registry.js';
 import type { Session } from './sessions.js';
 
@@ -80,4 +81,21 @@ export function readPeers(root: string): BridgePeer[] {
     out.push({ name: p.name, role: p.role, label: p.label, pid: p.pid, alive, lastSeen: p.last_seen });
   }
   return out;
+}
+
+/**
+ * Keep `.agent-bridge/` out of `git add -A` in a project repo without touching its .gitignore:
+ * one line in <git-common-dir>/info/exclude (the common dir, so worktrees are covered). Idempotent.
+ */
+export function ensureBridgeIgnored(root: string): void {
+  let r;
+  try { r = run('git', ['-C', root, 'rev-parse', '--git-common-dir']); } catch { return; }
+  if (r.code !== 0) return; // not a git repo
+  const file = path.join(path.resolve(root, r.stdout.trim()), 'info', 'exclude');
+  try {
+    const cur = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
+    if (cur.split('\n').some((l) => l.trim() === '.agent-bridge/')) return;
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.appendFileSync(file, `${cur && !cur.endsWith('\n') ? '\n' : ''}.agent-bridge/\n`);
+  } catch { /* read-only repo: the bridge still works */ }
 }

@@ -12,7 +12,7 @@ import { isDir, readJson, writeJson } from './fsutil.js';
 import { run } from './exec.js';
 import { findProject, listProjects } from './registry.js';
 import type { HubConfig } from './config.js';
-import { bridgeDir, writeBridgeMcp } from './bridge.js';
+import { bridgeDir, ensureBridgeIgnored, writeBridgeMcp } from './bridge.js';
 
 export type SessionStatus = 'starting' | 'idle' | 'working' | 'waiting' | 'exited';
 
@@ -127,7 +127,7 @@ export class Tmux {
   /** Paste text as one bracketed paste, then press Enter. */
   async sendText(target: string, text: string, submit = true): Promise<void> {
     const buf = `cchub-${crypto.randomBytes(4).toString('hex')}`;
-    this.ok('set-buffer', '-b', buf, '--', text);
+    this.ok('set-buffer', '-b', buf, '--', text.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, ''));
     this.ok('paste-buffer', '-p', '-d', '-b', buf, '-t', target);
     if (submit) {
       await new Promise((r) => setTimeout(r, 300));
@@ -293,7 +293,7 @@ function bridgePrompt(title?: string): string {
 Other Claude sessions of this project may run at the same time (agent-bridge MCP, peers named claude-<id>). Use it instead of Claude Code's native cross-session messages, which can wait for approval.
 - At start call set_identity with label${title ? ` "${title}"` : ''}; update it when you know your task.
 - Before large or shared work (many files, a DB, ports, preview servers) call list_peers; if someone overlaps, agree who does what with send_message before editing.
-- Keep messages short; name files by path. Never reply to plain acknowledgements (ok, thanks, done): silence ends the thread.
+- Answer a message with send_message(reply_to=<its id>) so the thread's turn limit applies. Keep messages short; name files by path. Never reply to plain acknowledgements (ok, thanks, done): silence ends the thread.
 - A typed line "[agent-bridge] … call read_inbox" means: call read_inbox and act on it.`;
 }
 
@@ -394,6 +394,7 @@ export function launchSession(cfg: HubConfig, tmux: Tmux, projectName: string, o
   const settingsFile = writeBridgeSettings(cfg);
   // agent-bridge: identity claude-<id>; the mailbox is the main repo's, so worktree sessions share it
   const mcpFile = writeBridgeMcp();
+  if (mcpFile) ensureBridgeIgnored(project.path);
   const title = opts.title ?? `${project.name} #${id}`;
   const env = {
     ...parseEnvFile(path.join(project.path, '.env')),

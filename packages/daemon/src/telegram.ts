@@ -17,7 +17,7 @@ import { describeTool, needsUser, TRUST_MSG, type PermissionDecision } from './m
 import { keyOf, splitKey, type Fleet, type FSession, type NodeApi, type ProjectInfo } from './nodes.js';
 import { chunkMarkdown, mdToTelegramHtml } from './tgformat.js';
 import { formatAlert, formatUsage, usageAlerts, type PlanUsage } from './usage.js';
-import { peerLine, type PeerInfo } from './bridge.js';
+import { MirrorCoalescer, peerLine, type PeerInfo } from './bridge.js';
 import { limiter, rewriteReply, worthRewriting } from './friendly.js';
 import { MAX_CAPTION, planDelivery, type DeliveryResult, type OutFile, type OutKind, type OutMessage } from './outbox.js';
 
@@ -98,6 +98,7 @@ export const BOT_COMMANDS = [
   { command: 'get', description: 'Send me a file: /get <path> [doc]' },
   { command: 'friendly', description: 'Easy-to-read replies on/off (here or everywhere)' },
   { command: 'peers', description: 'Sessions of this project; /peers on|off = show their chat' },
+  { command: 'unmute', description: 'Resume session-to-session nudges: /unmute <id>' },
   { command: 'mute', description: 'Stop session-to-session nudges: /mute <id> [minutes]' },
   { command: 'trust', description: 'Answer Yes to "trust this folder"' },
   { command: 'resume', description: 'Restart an exited session' },
@@ -127,6 +128,7 @@ In a session topic:
   /trust — answer Yes to "trust this folder"
   /peers [on|off] — sessions of this project; show or hide their messages to each other
   /mute <id> [minutes] — stop nudges between sessions (0 = unmute)
+  /unmute <id> — resume them, also after the loop guard paused a pair
   /get <path> [doc] — send me a file from the session (photo/video inline; doc = as a file)
 In General:
   /adopt — Claude sessions running in normal terminals; take one over so it runs here (and in tmux)
@@ -318,13 +320,34 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
   });
 
   // ---------- messages between sessions (agent-bridge): one silent line in the topic of each side ----------
+  const mirror = new MirrorCoalescer();
+  let mirrorBlockedUntil = 0;
+  /** Lowest priority: no retry. On a 429 mirror posts stop for the time Telegram asks, so replies and permission prompts get the budget. */
+  async function mirrorPost(key: string, text: string) {
+    const chat = chatId();
+    const thread = state.topics[key];
+    if (!chat || !thread || Date.now() < mirrorBlockedUntil) return;
+    try { await bot.api.sendMessage(chat, text, { message_thread_id: thread, disable_notification: true } as any); }
+    catch (e: any) {
+      if (e.error_code === 429) mirrorBlockedUntil = Date.now() + (e.parameters?.retry_after ?? 30) * 1000;
+      log('telegram mirror dropped:', e.description ?? e.message);
+    }
+  }
+  const mirrorTimer = setInterval(() => { for (const [key, text] of mirror.due()) void mirrorPost(key, text); }, 5000);
+  mirrorTimer.unref();
   fleet.on('peer-message', (machine, m) => {
+    if (m.notice) { // loop guard: always shown, with sound
+      for (const id of new Set([m.fromId, ...m.toIds])) { const s = id && fleet.find(`${machine}:${id}`); if (s) void sendToSession(s, m.notice); }
+      return;
+    }
     if (state.peers === false) return;
-    const text = peerLine(m);
+    const line = peerLine(m);
+    // the recipients' topics, plus one line in the sender's
     for (const id of new Set([m.fromId, ...m.toIds])) {
       const key = id && `${machine}:${id}`;
-      const s = key && !state.quiet?.includes(key) ? fleet.find(key) : undefined;
-      if (s) void sendToSession(s, text, { disable_notification: true });
+      if (!key || state.quiet?.includes(key) || !fleet.find(key)) continue;
+      const out = mirror.add(key, line);
+      if (out) void mirrorPost(key, out);
     }
   });
 
@@ -732,7 +755,7 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
   cmd('mute', async (ctx) => {
     const args = String(ctx.match ?? '').trim().split(/\s+/).filter(Boolean);
     const here = inSession(ctx);
-    let s = args[0] && !(here && args.length === 1 && /^\d{1,4}$/.test(args[0])) ? fleet.find(args[0].includes(':') ? args[0] : `${fleet.localMachine}:${args[0]}`) ?? fleet.all().find((x) => x.id.startsWith(args[0])) : undefined;
+    let s = args[0] && !(here && args.length === 1 && /^\d{1,4}$/.test(args[0])) ? fleet.find(args[0].includes(':') ? args[0] : `${fleet.localMachine}:${args[0]}`) ?? (args[0].length >= 4 ? fleet.all().find((x) => x.id.startsWith(args[0])) : undefined) : undefined;
     if (s) args.shift(); else s = here;
     if (!s) return ctx.reply('Usage: /mute <session id> [minutes]  (0 = unmute; inside a topic the id is optional)');
     const minutes = args[0] === undefined ? 30 : Number(args[0]);
@@ -742,6 +765,8 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
       return ctx.reply(minutes > 0 ? `🔇 ${s.id} is not nudged about messages from other sessions for ${minutes} min (they wait in its inbox).` : `🔔 ${s.id} gets nudges again.`);
     } catch (e: any) { return ctx.reply(`❌ ${e.message}`); }
   });
+
+  cmd('unmute', (ctx) => { (ctx as any).match = `${String(ctx.match ?? '').trim()} 0`.trim(); return handlers.get('mute')!(ctx as any); });
 
   cmd('usage', async (ctx) => {
     const list = nodes().filter((n) => n.online);
