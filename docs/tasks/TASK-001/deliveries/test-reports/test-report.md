@@ -30,3 +30,14 @@
 | Killing A releases its claims (daemon log "released 2 claim(s)") | ✅ |
 | B edits A's file: warn-only `additionalContext` arrived only AFTER the edit | ❌ → user chose "deny the first attempt, allow a retry within 10 min" |
 | After the change, B's Edit of a claimed file is stopped with the reason and the file stays untouched | ✅ |
+
+# Phase 3 (2026-11-26)
+**Automated:** 76/76 pass.
+
+**Live check (zbook, Haiku session f5a60f and an outside `claude --resume` of the same conversation):**
+| Check | Result |
+|---|---|
+| `cchub adopt -l` marks the outside copy `⚠ duplicate of f5a60f` | ✅ |
+| `cchub adopt --stop-duplicate <pid>` stops only the outside copy; the CCHub session stays | ✅ |
+| Within 30 s Telegram gets the warning with 🛑 button (daemon log "duplicate: … warned", added in PR #20) | ✅ |
+| Fleet relay | unit/harness only (only one machine in the fleet) |
