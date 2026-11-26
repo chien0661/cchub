@@ -397,7 +397,7 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
     if (!s) return;
     void (async () => { // the topic may not exist yet or Telegram may fail: try again a few times
       for (let i = 0; i < 4; i++) {
-        if (await sendToSession(s, dupText(d.pid, d.tty ?? d.cwd), { reply_markup: dupKeyboard(machine, d.id, d.pid) })) return;
+        if (await sendToSession(s, dupText(d.pid, d.tty ?? d.cwd), { reply_markup: dupKeyboard(machine, d.id, d.pid) })) { log(`duplicate: ${machine}:${d.id} also open in pid ${d.pid}, warned`); return; }
         await new Promise((r) => setTimeout(r, 15_000));
       }
     })();
