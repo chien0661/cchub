@@ -769,13 +769,15 @@ describe('launchSession with agent-bridge', () => {
     const c1 = plain.calls[0];
     expect(c1.command).toContain(`--mcp-config=${bridgeMcpFile()}`);
     expect(JSON.parse(fs.readFileSync(bridgeMcpFile(), 'utf8')).mcpServers['agent-bridge']).toEqual({ command: process.execPath, args: [bridgeServerFile()] });
-    expect(c1.env).toMatchObject({ AGENT_NAME: 'claude', AGENT_TAG: s1.id, AGENT_BRIDGE_DIR: path.join(repo, '.agent-bridge'), CCHUB_SESSION: s1.id });
+    expect(c1.env).toMatchObject({ AGENT_NAME: 'claude', AGENT_TAG: s1.id, AGENT_BRIDGE_DIR: path.join(repo, '.agent-bridge'), AGENT_BRIDGE_ROOT: repo, CCHUB_SESSION: s1.id });
     expect(JSON.parse(fs.readFileSync(path.join(process.env.CCHUB_HOME!, 'bridge-settings.json'), 'utf8')).permissions.allow).toContain('mcp__agent-bridge__*');
 
     // not logged into Telegram: the prompt still carries the peer-session part, not the Telegram one
     const prompt = flag(c1.command, '--append-system-prompt');
     expect(prompt).toContain('Working with other sessions');
     expect(prompt).toContain('"api work"');
+    expect(prompt).toMatch(/claim_files[\s\S]*resource:db[\s\S]*release_files/);
+    expect(JSON.parse(fs.readFileSync(path.join(process.env.CCHUB_HOME!, 'bridge-settings.json'), 'utf8')).hooks.PreToolUse[0].matcher).toBe('Edit|Write|MultiEdit|NotebookEdit');
     expect(prompt).not.toContain('send-to-telegram');
 
     const wt = fakeTmux();
@@ -784,6 +786,7 @@ describe('launchSession with agent-bridge', () => {
     expect(wt.calls[0].cwd).toBe(s2.cwd);
     expect(wt.calls[0].env.AGENT_BRIDGE_DIR).toBe(path.join(repo, '.agent-bridge')); // main repo, not the worktree
     expect(wt.calls[0].env.AGENT_TAG).toBe(s2.id);
+    expect(wt.calls[0].env.AGENT_BRIDGE_ROOT).toBe(s2.cwd); // claims are relative to the worktree
   });
 
   it('skips the bridge when the library has no agent-bridge server', async () => {

@@ -61,6 +61,7 @@ export function createServer(cfg: HubConfig, mgr: SessionManager, extra: Route[]
     }),
     route('GET', '/api/usage', (_r, _b, _p, u) => planUsage(u.searchParams.get('fresh') ? 0 : 60_000)),
     route('GET', '/api/peers', (_r, _b, _p, u) => mgr.peers(u.searchParams.get('project') || undefined)),
+    route('GET', '/api/board', (_r, _b, _p, u) => mgr.board(u.searchParams.get('project') || undefined)),
     route('POST', '/api/sessions/:id/mute', (_r, b, p) => mgr.mute(p.id, Number(b.minutes ?? 30))),
     route('GET', '/api/external', () => mgr.externals()),
     route('POST', '/api/adopt', (_r, b) => mgr.adopt(b.ref ? String(b.ref) : undefined, { kill: !!b.kill, force: !!b.force, cwd: b.cwd, title: b.title, project: b.project, whenIdle: !!b.whenIdle })),

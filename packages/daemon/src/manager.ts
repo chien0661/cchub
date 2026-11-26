@@ -1,9 +1,9 @@
 import { EventEmitter } from 'node:events';
 import {
-  Tmux, launchSession, loadSessions, saveSessions, removeWorktree, findProject, externalSessions, stopProcess, projectForDir, isDir, conversationCwd,
+  Tmux, bridgeName, releaseClaims, sessionRoot, launchSession, loadSessions, saveSessions, removeWorktree, findProject, externalSessions, stopProcess, projectForDir, isDir, conversationCwd,
   type HubConfig, type Session, type NewSessionOptions, type ExternalSession,
 } from '@cchub/core';
-import { BridgeWatcher, type PeerInfo, type PeerMessage } from './bridge.js';
+import { BridgeWatcher, type BoardInfo, type ClaimEvent, type PeerInfo, type PeerMessage } from './bridge.js';
 import { prepareFiles, type DeliveryResult, type OutMessage } from './outbox.js';
 
 export interface PermissionRequest {
@@ -51,6 +51,8 @@ export interface ManagerEvents {
   notification: [Session, { type?: string; message: string }];
   /** A session wrote to another one (or to all) through agent-bridge. */
   'peer-message': [PeerMessage];
+  /** Claims were taken or released (agent-bridge locks.json). */
+  'claim-event': [ClaimEvent];
 }
 
 export class SessionManager extends EventEmitter<ManagerEvents> {
@@ -67,6 +69,7 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
     for (const s of loadSessions()) this.sessions.set(s.id, s);
     this.bridge = new BridgeWatcher({ list: () => this.list(), send: (s, text) => this.tmux.sendText(s.target, text) });
     this.bridge.on('peer-message', (m) => this.emit('peer-message', m));
+    this.bridge.on('claim-event', (e) => this.emit('claim-event', e));
     // watchers follow the live sessions: started with the first, stopped after the last
     this.on('session', () => this.bridge.sync());
     this.on('removed', () => this.bridge.sync());
@@ -78,6 +81,14 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
 
   /** Peers (sessions of this machine and other agent-bridge peers) of a project, or of all projects. */
   peers(project?: string): PeerInfo[] { return this.bridge.peers(project); }
+
+  /** Peers and active claims of a project, or of all projects. */
+  board(project?: string): BoardInfo { return this.bridge.board(project); }
+
+  /** A session that ended, was killed or was lost keeps no claims: peers would be blocked by a ghost until its TTL. */
+  private releaseClaims(s: Session): void {
+    try { const n = releaseClaims(sessionRoot(s), bridgeName(s.id)); if (n) console.log(new Date().toISOString(), `released ${n} claim(s) of ${s.id}`); } catch { /* the claims lapse with the dead owner */ }
+  }
 
   /** Stop nudging a session about new peer messages for `minutes` (0 = unmute). */
   mute(id: string, minutes: number): { id: string; until?: string } { return this.bridge.mute(this.get(id).id, minutes); }
@@ -242,6 +253,7 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
   kill(id: string, opts: { removeWorktree?: boolean } = {}): Session {
     const s = this.get(id);
     this.tmux.killWindow(s.target);
+    this.releaseClaims(s);
     if (opts.removeWorktree && s.worktree) removeWorktree(s.worktree.repo, s.cwd);
     this.sessions.delete(s.id);
     this.persist();
@@ -279,7 +291,7 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
       const gone = !w || w.dead;
       if (gone) {
         // no SessionEnd hook first: the process was killed (OOM, crash) rather than quit
-        if (s.status !== 'exited') this.update(s, { status: 'exited', waitingFor: undefined, lostAt: new Date().toISOString() });
+        if (s.status !== 'exited') { this.update(s, { status: 'exited', waitingFor: undefined, lostAt: new Date().toISOString() }); this.releaseClaims(s); }
         continue;
       }
       // Before SessionStart fires Claude may sit on the folder-trust dialog (default answer: No).
@@ -330,6 +342,7 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
       }
       case 'SessionEnd':
         this.update(s, { status: 'exited', waitingFor: undefined, lostAt: undefined });
+        this.releaseClaims(s);
         break;
       case 'PermissionRequest': {
         const what = describeTool(body.tool_name, body.tool_input);

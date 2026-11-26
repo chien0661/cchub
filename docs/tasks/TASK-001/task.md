@@ -38,9 +38,9 @@ The library already has **agent-bridge**: an MCP server (`~/.cchub/library/mcp-s
 - [x] A message to a busy or idle session is delivered: the daemon watches the mailbox and nudges the recipient in tmux, either when it is idle or at its next Stop. No message waits for a manual approval.
 - [x] Each cross-session message shows in both Telegram topics (`↔️ a → b: …`), and `/peers off` turns this off.
 - [x] Loop guard: a turn limit per thread (agent-bridge `BRIDGE_MAX_TURNS`), a rate limit per pair of sessions, and `/mute <id>`.
-- [ ] Work split: `claim_files` before editing shared paths. Shared resources (DB, ports, preview servers) are claimed as `resource:<name>`. Claims are released when the session exits or is killed.
-- [ ] A PreToolUse hook warns (it does not block by default) when Edit or Write touches a path claimed by another live session.
-- [ ] `/board` in a topic shows the project's claims and peers. Claims and releases are summarised in the project's topics.
+- [x] Work split: `claim_files` before editing shared paths. Shared resources (DB, ports, preview servers) are claimed as `resource:<name>`. Claims are released when the session exits or is killed.
+- [x] A PreToolUse hook warns (it does not block by default) when Edit or Write touches a path claimed by another live session.
+- [x] `/board` in a topic shows the project's claims and peers. Claims and releases are summarised in the project's topics.
 - [ ] Duplicate detection: two processes on one conversation, or two sessions on one repo and branch without a worktree, produce a warning on Telegram and in `adopt -l` / `/adopt`.
 - [ ] Cross-machine (phase 3): the hub relays bridge messages between nodes of the same project.
 
@@ -48,8 +48,8 @@ The library already has **agent-bridge**: an MCP server (`~/.cchub/library/mcp-s
 
 - [ ] Two sessions of one project see each other and exchange a message while one of them is busy; the reply arrives without the user touching a terminal.
 - [ ] Both topics show the exchange; `/peers off` hides it.
-- [ ] A second claim on an owned path is refused with the owner's name; killing the owner frees it.
-- [ ] Editing a path claimed by another session prints a warning in that session.
+- [x] A second claim on an owned path is refused with the owner's name; killing the owner frees it.
+- [x] Editing a path claimed by another session prints a warning in that session.
 - [ ] Opening one conversation twice is reported on Telegram within a minute.
 - [ ] Tests cover routing, delivery while busy, loop guard, claim/expiry and the hook; README updated.
 
@@ -77,6 +77,7 @@ The library already has **agent-bridge**: an MCP server (`~/.cchub/library/mcp-s
 ## Notes
 
 - 2026-11-26: Phase 1 tested and merged (see deliveries/test-reports/test-report.md). Phases 2 (claims, edit warning, /board) and 3 (duplicates, fleet relay) remain.
+- 2026-11-26: Phase 2 implemented (claims, edit warning hook, /board, release on death); IN_REVIEW. Needs agent-bridge 1.1.0 from the library branch task-001-phase2.
 
 Phase 1 (talk) implemented on this branch; phases 2 (split work) and 3 (duplicates, fleet) remain, as separate PRs.
 - Loop guard: the per-thread turn limit is agent-bridge's own `BRIDGE_MAX_TURNS` (default 6); cchub adds the per-pair rate limit and `/mute`.

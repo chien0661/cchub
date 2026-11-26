@@ -397,6 +397,15 @@ program.command('peers [project]').description('Sessions of a project and how to
     }
   }));
 
+program.command('board [project]').description('Sessions of a project and the files/resources they have claimed (agent-bridge)')
+  .action(act(async (project?: string) => {
+    const b = await d.api<any>('GET', `/api/board${project ? `?project=${encodeURIComponent(project)}` : ''}`);
+    if (!b.peers.length) return console.log('no running sessions');
+    for (const p of b.peers) console.log(`${p.id ? d.statusIcon(p.status) : '🔌'} ${p.name.padEnd(18)} ${p.project.padEnd(18)} ${c.dim(p.title ?? '')}${p.label && p.label !== p.title ? ` — ${p.label}` : ''}`);
+    console.log(b.claims.length ? '' : c.dim('\nno claims'));
+    for (const k of b.claims) console.log(`🔒 ${String(k.path).padEnd(32)} ${k.ownerTitle ? `${k.ownerTitle} (${k.owner})` : k.owner}${k.task ? ` · ${k.task}` : ''} ${c.dim(`until ${new Date(k.expires).toLocaleTimeString()}`)}`);
+  }));
+
 program.command('usage').description('Claude plan usage on this machine (same numbers as /usage in Claude)').action(act(async () => {
   const { formatUsage } = await import('@cchub/daemon/dist/usage.js' as any).catch(() => ({ formatUsage: null as any }));
   const u = await d.api('GET', '/api/usage?fresh=1');

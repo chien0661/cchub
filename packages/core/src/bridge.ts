@@ -12,6 +12,8 @@ import type { Session } from './sessions.js';
 
 export const bridgeMcpFile = () => path.join(paths.home, 'bridge-mcp.json');
 export const bridgeServerFile = () => path.join(paths.mcpServers, 'agent-bridge-server', 'index.js');
+/** Normalize/overlap rules shared by the server and the edit-warning hook (agent-bridge >= 1.1). Override: CCHUB_BRIDGE_CLAIMS. */
+export const bridgeClaimsModule = () => process.env.CCHUB_BRIDGE_CLAIMS || path.join(path.dirname(bridgeServerFile()), 'claims.mjs');
 
 /** One line of messages.jsonl. `to` is a peer name, "all" or "*". */
 export interface BridgeMessage { id: string; ts: string; from: string; to: string; type?: string; body: string; thread?: string }
@@ -112,4 +114,44 @@ export function ensureBridgeIgnored(root: string): void {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.appendFileSync(file, `${cur && !cur.endsWith('\n') ? '\n' : ''}.agent-bridge/\n`);
   } catch { /* read-only repo: the bridge still works */ }
+}
+
+/** A claim in locks.json (a file/dir path relative to the owner's checkout root, or a `resource:<name>` key). */
+export interface BridgeClaim { path: string; owner: string; task?: string; ts?: string; expires: string }
+
+const readLocks = (file: string): BridgeClaim[] => { try { return readJson<{ claims?: BridgeClaim[] }>(file, {}).claims ?? []; } catch { return []; } };
+
+export const locksFile = (root: string) => path.join(bridgeDir(root), 'locks.json');
+
+/** Claims that still count: not expired and the owner's process is alive (same rule as agent-bridge's validClaim). */
+export function readClaims(root: string): BridgeClaim[] {
+  const alive = new Map(readPeers(root).map((p) => [p.name, p.alive]));
+  const all = readLocks(locksFile(root));
+  return all.filter((c) => c && typeof c.path === 'string' && typeof c.owner === 'string' && Date.parse(c.expires) > Date.now() && alive.get(c.owner));
+}
+
+const sleepSync = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+/**
+ * Remove every claim of `owner` from a project's locks.json, under agent-bridge's own lock
+ * (`locks.json.lock`, created O_EXCL, stale after 5 s) so a running server's read-modify-write is not
+ * interleaved. Returns how many claims went. Never throws: a stuck lock only means the claims lapse
+ * on their own (owner dead => invalid at once).
+ */
+export function releaseClaims(root: string, owner: string): number {
+  const file = locksFile(root);
+  if (!fs.existsSync(file)) return 0;
+  const lf = file + '.lock';
+  let got = false;
+  for (let i = 0; i < 100 && !got; i++) {
+    try { fs.writeFileSync(lf, String(process.pid), { flag: 'wx' }); got = true; }
+    catch { try { if (Date.now() - fs.statSync(lf).mtimeMs > 5000) fs.unlinkSync(lf); } catch { /* raced */ } sleepSync(20); }
+  }
+  if (!got) return 0;
+  try {
+    const claims = readLocks(file);
+    const keep = claims.filter((c) => c.owner !== owner);
+    if (keep.length !== claims.length) fs.writeFileSync(file, JSON.stringify({ claims: keep }, null, 1));
+    return claims.length - keep.length;
+  } catch { return 0; } finally { try { fs.unlinkSync(lf); } catch { /* gone */ } }
 }

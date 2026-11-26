@@ -17,7 +17,7 @@ import { describeTool, needsUser, TRUST_MSG, type PermissionDecision } from './m
 import { keyOf, splitKey, type Fleet, type FSession, type NodeApi, type ProjectInfo } from './nodes.js';
 import { chunkMarkdown, mdToTelegramHtml } from './tgformat.js';
 import { formatAlert, formatUsage, usageAlerts, type PlanUsage } from './usage.js';
-import { MirrorCoalescer, peerLine, type PeerInfo } from './bridge.js';
+import { MirrorCoalescer, peerLine, type BoardInfo, type PeerInfo } from './bridge.js';
 import { limiter, rewriteReply, worthRewriting } from './friendly.js';
 import { MAX_CAPTION, planDelivery, type DeliveryResult, type OutFile, type OutKind, type OutMessage } from './outbox.js';
 
@@ -98,6 +98,7 @@ export const BOT_COMMANDS = [
   { command: 'get', description: 'Send me a file: /get <path> [doc]' },
   { command: 'friendly', description: 'Easy-to-read replies on/off (here or everywhere)' },
   { command: 'peers', description: 'Sessions of this project; /peers on|off = show their chat' },
+  { command: 'board', description: 'Sessions of this project and what they have claimed' },
   { command: 'unmute', description: 'Resume session-to-session nudges: /unmute <id>' },
   { command: 'mute', description: 'Stop session-to-session nudges: /mute <id> [minutes]' },
   { command: 'trust', description: 'Answer Yes to "trust this folder"' },
@@ -127,6 +128,7 @@ In a session topic:
   /esc — interrupt (Esc)     /keys <k…> — raw keys (e.g. /keys Down Enter)
   /trust — answer Yes to "trust this folder"
   /peers [on|off] — sessions of this project; show or hide their messages to each other
+  /board — peers plus the files and resources they have claimed
   /mute <id> [minutes] — stop nudges between sessions (0 = unmute)
   /unmute <id> — resume them, also after the loop guard paused a pair
   /get <path> [doc] — send me a file from the session (photo/video inline; doc = as a file)
@@ -141,6 +143,15 @@ Setup:
 export function peersText(list: PeerInfo[], self?: string): string {
   if (!list.length) return 'No sessions here yet.';
   return list.map((p) => `${p.id ? ICON[p.status ?? 'idle'] : '🔌'} ${p.name}${p.id === self ? ' (this one)' : ''}${p.title ? ` · ${p.title}` : ''}${p.label && p.label !== p.title ? ` — ${p.label}` : ''}${p.muted ? ' 🔇' : ''}${p.id && !p.alive ? ' (bridge not started)' : ''}`).join('\n');
+}
+
+/** /board: peers, then claims (owner = session title when it is a CCHub session). */
+export function boardText(b: BoardInfo, self?: string): string {
+  const hhmm = (iso: string) => { const d = new Date(iso); return isNaN(+d) ? iso : `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`; };
+  const claims = b.claims.length
+    ? b.claims.map((c) => `🔒 ${c.path} — ${c.ownerTitle ? `${c.ownerTitle} (${c.owner})` : c.owner}${c.task ? ` · ${c.task}` : ''} · until ${hhmm(c.expires)}`).join('\n')
+    : 'No claims.';
+  return `${peersText(b.peers, self)}\n\nClaims\n${claims}`;
 }
 
 /** Download a Telegram file (over IPv4) into memory; the session's machine stores it. */
@@ -335,6 +346,16 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
   }
   const mirrorTimer = setInterval(() => { for (const [key, text] of mirror.due()) void mirrorPost(key, text); }, 5000);
   mirrorTimer.unref();
+  // claims taken/released: one coalesced line per topic, never a post per claim
+  fleet.on('claim-event', (machine, e) => {
+    if (state.peers === false) return;
+    for (const id of e.ids) {
+      const key = `${machine}:${id}`;
+      if (state.quiet?.includes(key) || !fleet.find(key)) continue;
+      const out = mirror.add(key, e.line);
+      if (out) void mirrorPost(key, out);
+    }
+  });
   fleet.on('peer-message', (machine, m) => {
     if (m.notice) { // loop guard: always shown, with sound
       for (const id of new Set([m.fromId, ...m.toIds])) { const s = id && fleet.find(`${machine}:${id}`); if (s) void sendToSession(s, m.notice); }
@@ -752,6 +773,16 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
     return ctx.reply(out.join('\n\n') || 'No running sessions.');
   });
 
+  cmd('board', async (ctx) => {
+    const s = inSession(ctx);
+    if (s) return needSession(ctx, async (s2, n) => ctx.reply(`📌 ${s2.project}\n${boardText(await n.board(s2.project), s2.id)}`));
+    const out: string[] = [];
+    for (const n of nodes().filter((x) => x.online)) {
+      try { const b = await n.board(); if (b.peers.length || b.claims.length) out.push(`${multi() ? `[${n.machine}] ` : ''}${boardText(b)}`); } catch (e: any) { out.push(`❌ ${n.machine}: ${e.message}`); }
+    }
+    return ctx.reply(out.join('\n\n') || 'No running sessions.');
+  });
+
   cmd('mute', async (ctx) => {
     const args = String(ctx.match ?? '').trim().split(/\s+/).filter(Boolean);
     const here = inSession(ctx);
@@ -828,7 +859,8 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
       kb.text('🖥 Screen', 'm:screen').text('ℹ️ Status', 'm:status').row()
         .text('⎋ Esc', 'm:esc').text('✅ Trust folder', 'm:trust').row()
         .text('📎 Get file', 'm:get').text('⌨ Keys', 'm:keys').row()
-        .text('👥 Peers', 'm:peers').text('🔇 Mute 30m', 'm:mute').row()
+        .text('👥 Peers', 'm:peers').text('📌 Board', 'm:board').row()
+        .text('🔇 Mute 30m', 'm:mute').row()
         .text('↵ Enter', 'k:Enter').text('↑', 'k:Up').text('↓', 'k:Down').text('1', 'k:1').text('2', 'k:2').text('3', 'k:3').row()
         .text('▶️ Resume', 'm:resume').text('🛑 Kill', 'm:killask').row()
         .text(friendlyOn(s) ? '📝 Plain replies' : '✨ Easy replies', 'm:friendly')
