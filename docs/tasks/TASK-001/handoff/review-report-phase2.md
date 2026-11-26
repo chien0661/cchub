@@ -54,7 +54,11 @@
 ### Issue 1: `/board` fails silently once the list passes Telegram's 4096-character limit
 **File:** `packages/daemon/src/telegram.ts:149` (`boardText`), `:776-784` (`cmd('board')`)
 **Severity:** Major (broken functionality)
-**Description:** `boardText` joins every peer and every claim, and does not truncate `path` or `task`. General `/board` also concatenates every node. When the text exceeds 4096 characters, `ctx.reply` throws "message is too long". `bot.catch` (`:1038`) only logs it, so the user gets no answer at all.
+**Description:** `boardText` joins every peer and every claim, and does not truncate `path` or `task`. General `/board` also concatenates every node. When the text exceeds 4096 characters, `ctx.reply` throws "message is too long":
+- In General, `bot.catch` (`:1038`) only logs the error, so the user gets no answer at all.
+- In a topic, `needSession` (`:699`) replies `❌ Bad Request: message is too long`.
+
+In both cases the board is never shown.
 **Failure scenario:** three sessions of one project each claim about 11 files with roughly 60-character paths. Measured: 30 claims give 3679 chars, 40 claims give 4899 chars. `/board` is meant to show exactly this situation, and at that point it shows nothing. A single agent with a long `task` string reaches the limit sooner.
 **Suggestion:**
 - Cap each field: path ≤ 80 chars, task ≤ 60 chars.
