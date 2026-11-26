@@ -56,7 +56,7 @@ The library already has **agent-bridge**: an MCP server (`~/.cchub/library/mcp-s
 ## Progress Checklist
 
 - [x] Implementation (phase 1)
-- [ ] Code Review
+- [x] Code Review
 - [ ] Testing
 - [ ] Documentation
 

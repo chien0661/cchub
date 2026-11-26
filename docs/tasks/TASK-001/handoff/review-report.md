@@ -3,7 +3,7 @@
 **Reviewer:** Code Review Agent
 **Date:** 2026-11-26
 **Branch:** feature/TASK-001-session-collab (`git diff master...HEAD`, docs excluded)
-**Status:** CHANGES_REQUESTED
+**Status:** APPROVED (re-review 2026-11-26, b323847; first pass: CHANGES_REQUESTED)
 
 ## Review Summary
 
@@ -137,3 +137,35 @@ There is one critical security issue: agent-controlled text reaches tmux as keys
 4. Batch or cap the Telegram mirror (Issue 4).
 5. Git-ignore `.agent-bridge/` (Issue 5).
 6. Add the missing tests listed above, re-run `npm run build && npx vitest run packages`, and set the status back to IN_REVIEW.
+
+---
+
+## Re-review (2026-11-26, commit b323847)
+
+**Build / tests:** `npm run build` OK; `npx vitest run packages` 79/79 passing (74 + 5 new).
+**Decision: APPROVED.** All Critical and Major findings are resolved; what remains is Minor.
+
+| # | Finding | Verdict | Evidence |
+|---|---|---|---|
+| 1 | Control chars typed into tmux | **Fixed** | `Tmux.sendText` (`packages/core/src/sessions.ts:130`) now removes `U+0000-0008, 000B-001F, 007F-009F`. It is the only text path into tmux: its two callers are the bridge nudge and `mgr.send`, which carries Telegram prompts and `/api/sessions/:id/send`. `sendKeys` (`/keys`, Esc, trust) stays raw by design and only allowed users can reach it. `oneLine`/`safeName` additionally clean the nudge, the event and the mirror. Probe on a private tmux: input `line1\n\tcode\r\nhi\e[201~\x03\x03\e[Z tail é 🙂`, pane received `\e[200~line1\r\tcode\rhi[201~[Z tail é 🙂\e[201~`, a single bracketed paste with no stray keys. |
+| 2 | Loop guard ineffective | **Fixed** | The prompt now asks for `reply_to`, so `BRIDGE_MAX_TURNS` binds. A hard cap of 20 nudges per pair per hour (both directions) pauses the pair until `/unmute` or `/mute <id> 0`. After that the pair is skipped on the `paused` check before the cap, so `pause()` runs and notifies only once per trip (test: pairMax 3 gives 3 nudges and 1 notice, and other pairs are unaffected). |
+| 3 | `claude` routed to sender | **Fixed** | `bridge.ts:152` excludes the sender; if no other session is live, the message is logged and dropped. Covered by a test. |
+| 4 | Mirror flood | **Fixed (mostly)** | `MirrorCoalescer` sends one post per topic per 30 s (≤ 1000 chars). Mirrors go out silently with no retry, and a 429 stops mirror posts for `retry_after`. Fake-clock test and probe confirm the batching. See Minor R2 for the 429 caveat. |
+| 5 | `.agent-bridge/` untracked | **Fixed** | `ensureBridgeIgnored` appends one line to `<git-common-dir>/info/exclude`. Checked on git 2.34: the main repo returns `.git`, a subfolder project returns `../.git` (resolved against `-C root`, so correct), and a worktree returns the absolute common dir, which is the file git reads for worktrees. The unanchored pattern also matches subfolder projects. The step is idempotent and a no-op outside a repo (tested, including a clean `git status`). |
+| 9, 11, 12 | Minor | Fixed / corrected | `/mute` prefix needs ≥ 4 chars; `sent`/`muted` pruned in `sync()`; handoff note corrected. |
+
+**Regression check of the `sendText` strip for all callers:**
+- Multi-line Telegram prompts keep `\n`; tmux pastes it as `\r` inside the bracketed paste, as before.
+- Tabs in pasted code are kept.
+- A Windows `\r\n` collapses to a single newline.
+- Non-ASCII text and emoji are untouched, because the regex works on code points, not UTF-8 bytes.
+
+The only legitimate content lost is literal C0/C1 characters (for example an ESC inside pasted ANSI-coloured output), which would have been interpreted as keystrokes anyway. No regression found.
+
+### Remaining Minor (non-blocking)
+- **R1** `telegram.ts` mirror: coalescing is per topic, not per group. With about 10 active session topics the mirror can still reach roughly 20 posts per minute. Consider a global budget.
+- **R2** `mirrorPost` only backs off after **its own** 429. Real messages (`sendToSession`/`safe`) still have no retry on 429, which was already the case before this branch, and the mirror does not see their 429s. Lines taken from the coalescer while the mirror is blocked are dropped, which is acceptable for a mirror.
+- **R3** `paused` and the coalescer's `topics` map are never pruned for ended sessions, and `mirrorTimer` is never cleared; both are small. The pair key uses the raw `from` while `/unmute` matches the lower-case `bridgeName`. agent-bridge always lower-cases, so this only matters for hand-written lines.
+- **R4** The loop-guard notice goes to every session topic of the project with sound, once per trip. That is acceptable, but the volume is noticeable in large projects.
+- Deferred from the first pass: items 6, 7, 8 and 10, plus the root cache from item 11.
+- Missing tests: `readMailbox` partial/truncation/late file, the `starting` hold, Manager wiring, Telegram handlers, and an end-to-end run with the real agent-bridge `index.js`. Hand these to the Test Agent.
