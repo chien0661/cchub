@@ -393,17 +393,21 @@ program.command('peers [project]').description('Sessions of a project and how to
     const list = await d.api<any[]>('GET', `/api/peers${project ? `?project=${encodeURIComponent(project)}` : ''}`);
     if (!list.length) return console.log('no running sessions');
     for (const p of list) {
-      console.log(`${p.id ? d.statusIcon(p.status) : '🔌'} ${p.name.padEnd(18)} ${p.project.padEnd(18)} ${c.dim(p.title ?? '')}${p.label && p.label !== p.title ? ` — ${p.label}` : ''}${p.muted ? c.warn(' muted') : ''}${p.id && !p.alive ? c.dim(' (bridge not started)') : ''}`);
+      console.log(`${p.id ? d.statusIcon(p.status) : '🔌'} ${plain(p.name).padEnd(18)} ${plain(p.project).padEnd(18)} ${c.dim(plain(p.title))}${p.label && p.label !== p.title ? ` — ${plain(p.label)}` : ''}${p.muted ? c.warn(' muted') : ''}${p.id && !p.alive ? c.dim(' (bridge not started)') : ''}`);
     }
   }));
+
+// agent-written text must not reach the terminal raw (escape sequences)
+// eslint-disable-next-line no-control-regex
+const plain = (x: unknown) => String(x ?? '').replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ');
 
 program.command('board [project]').description('Sessions of a project and the files/resources they have claimed (agent-bridge)')
   .action(act(async (project?: string) => {
     const b = await d.api<any>('GET', `/api/board${project ? `?project=${encodeURIComponent(project)}` : ''}`);
     if (!b.peers.length) return console.log('no running sessions');
-    for (const p of b.peers) console.log(`${p.id ? d.statusIcon(p.status) : '🔌'} ${p.name.padEnd(18)} ${p.project.padEnd(18)} ${c.dim(p.title ?? '')}${p.label && p.label !== p.title ? ` — ${p.label}` : ''}`);
+    for (const p of b.peers) console.log(`${p.id ? d.statusIcon(p.status) : '🔌'} ${plain(p.name).padEnd(18)} ${plain(p.project).padEnd(18)} ${c.dim(plain(p.title))}${p.label && p.label !== p.title ? ` — ${plain(p.label)}` : ''}`);
     console.log(b.claims.length ? '' : c.dim('\nno claims'));
-    for (const k of b.claims) console.log(`🔒 ${String(k.path).padEnd(32)} ${k.ownerTitle ? `${k.ownerTitle} (${k.owner})` : k.owner}${k.task ? ` · ${k.task}` : ''} ${c.dim(`until ${new Date(k.expires).toLocaleTimeString()}`)}`);
+    for (const k of b.claims) console.log(`🔒 ${plain(k.path).padEnd(32)} ${k.ownerTitle ? `${plain(k.ownerTitle)} (${plain(k.owner)})` : plain(k.owner)}${k.task ? ` · ${plain(k.task)}` : ''} ${c.dim(`until ${new Date(k.expires).toLocaleTimeString()}`)}`);
   }));
 
 program.command('usage').description('Claude plan usage on this machine (same numbers as /usage in Claude)').action(act(async () => {

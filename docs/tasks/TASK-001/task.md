@@ -2,7 +2,7 @@
 id: TASK-001
 type: feature
 title: Sessions in the hub talk to each other and split work
-status: IN_PROGRESS
+status: IN_REVIEW
 priority: High
 assigned: Unassigned
 created: 2026-11-26

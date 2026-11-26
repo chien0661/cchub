@@ -145,13 +145,20 @@ export function peersText(list: PeerInfo[], self?: string): string {
   return list.map((p) => `${p.id ? ICON[p.status ?? 'idle'] : '🔌'} ${p.name}${p.id === self ? ' (this one)' : ''}${p.title ? ` · ${p.title}` : ''}${p.label && p.label !== p.title ? ` — ${p.label}` : ''}${p.muted ? ' 🔇' : ''}${p.id && !p.alive ? ' (bridge not started)' : ''}`).join('\n');
 }
 
-/** /board: peers, then claims (owner = session title when it is a CCHub session). */
-export function boardText(b: BoardInfo, self?: string): string {
+/** /board: peers, then claims grouped by owner (owner = session title when it is a CCHub session). At most `max` claims are listed. */
+export function boardText(b: BoardInfo, self?: string, max = 50): string {
   const hhmm = (iso: string) => { const d = new Date(iso); return isNaN(+d) ? iso : `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`; };
-  const claims = b.claims.length
-    ? b.claims.map((c) => `🔒 ${c.path} — ${c.ownerTitle ? `${c.ownerTitle} (${c.owner})` : c.owner}${c.task ? ` · ${c.task}` : ''} · until ${hhmm(c.expires)}`).join('\n')
-    : 'No claims.';
-  return `${peersText(b.peers, self)}\n\nClaims\n${claims}`;
+  if (!b.claims.length) return `${peersText(b.peers, self)}\n\nClaims\nNo claims.`;
+  const shown = b.claims.slice(0, max);
+  const lines: string[] = [];
+  for (const owner of new Set(shown.map((c) => c.owner))) {
+    const mine = shown.filter((c) => c.owner === owner);
+    const first = mine[0];
+    lines.push(`🔒 ${first.ownerTitle ? `${first.ownerTitle} (${owner})` : owner}${first.task ? ` · ${first.task.slice(0, 60)}` : ''} · until ${hhmm(first.expires)}`);
+    for (const c of mine) lines.push(`   ${c.path.slice(0, 80)}${c.task && c.task !== first.task ? ` · ${c.task.slice(0, 60)}` : ''}`);
+  }
+  if (b.claims.length > max) lines.push(`…and ${b.claims.length - max} more (cchub board for all)`);
+  return `${peersText(b.peers, self)}\n\nClaims\n${lines.join('\n')}`;
 }
 
 /** Download a Telegram file (over IPv4) into memory; the session's machine stores it. */
@@ -773,14 +780,17 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
     return ctx.reply(out.join('\n\n') || 'No running sessions.');
   });
 
+  /** Replies longer than Telegram's limit arrive in parts instead of failing. */
+  const replyLong = async (ctx: Context, text: string) => { for (const part of chunk(text, 3800)) await ctx.reply(part); };
+
   cmd('board', async (ctx) => {
     const s = inSession(ctx);
-    if (s) return needSession(ctx, async (s2, n) => ctx.reply(`📌 ${s2.project}\n${boardText(await n.board(s2.project), s2.id)}`));
+    if (s) return needSession(ctx, async (s2, n) => replyLong(ctx, `📌 ${s2.project}\n${boardText(await n.board(s2.project), s2.id)}`));
     const out: string[] = [];
     for (const n of nodes().filter((x) => x.online)) {
       try { const b = await n.board(); if (b.peers.length || b.claims.length) out.push(`${multi() ? `[${n.machine}] ` : ''}${boardText(b)}`); } catch (e: any) { out.push(`❌ ${n.machine}: ${e.message}`); }
     }
-    return ctx.reply(out.join('\n\n') || 'No running sessions.');
+    return replyLong(ctx, out.join('\n\n') || 'No running sessions.');
   });
 
   cmd('mute', async (ctx) => {

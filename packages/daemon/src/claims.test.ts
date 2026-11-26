@@ -52,7 +52,7 @@ function runGuard(tag: string | undefined, dir: string, root: string | undefined
 }
 const pre = (file: string, key: 'file_path' | 'notebook_path' = 'file_path') => ({ hook_event_name: 'PreToolUse', tool_name: 'Edit', tool_input: { [key]: file } });
 
-describe.skipIf(!have)('claims module', () => {
+describe.skipIf(!have)('claims module (needs the agent-bridge 1.1 dev clone: set CCHUB_BRIDGE_SERVER)', () => {
   it('keeps resource: keys opaque and apart from files', async () => {
     const m = await import(CLAIMS);
     expect(m.normPath('resource:port:5180', '/x', '/x')).toBe('resource:port:5180');
@@ -77,7 +77,7 @@ describe.skipIf(!have)('claims module', () => {
   });
 });
 
-describe.skipIf(!have)('edit-warning hook against the real agent-bridge server', () => {
+describe.skipIf(!have)('edit-warning hook against the real agent-bridge server (needs the agent-bridge 1.1 dev clone: set CCHUB_BRIDGE_SERVER)', () => {
   async function owner(tag = 'aa11', cwdSub = '') {
     const root = fs.realpathSync(tmp('cchub-root-'));
     fs.mkdirSync(path.join(root, 'src', 'sub'), { recursive: true });
@@ -169,9 +169,11 @@ describe.skipIf(!have)('edit-warning hook against the real agent-bridge server',
       expect([r.stdout, r.status]).toEqual(['', 0]);
     } finally { p.close(); }
   });
+});
 
+describe('edit-warning hook registration (no server needed)', () => {
   it('registers PreToolUse for the editing tools only, with no permission decision in the script', async () => {
-    process.env.CCHUB_BRIDGE_CLAIMS = CLAIMS;
+    process.env.CCHUB_BRIDGE_CLAIMS = '/any/claims.mjs'; // static check: the module need not exist
     const file = writeBridgeSettings(loadConfig());
     const h = JSON.parse(fs.readFileSync(file, 'utf8')).hooks.PreToolUse;
     expect(h).toHaveLength(1);
@@ -252,17 +254,17 @@ describe('claims on the board', () => {
       expect(b.peers.map((x) => x.name).sort()).toEqual(['claude-aa11', 'claude-bb22']);
       const text = boardText(b, 'aa11');
       expect(text).toContain('claude-aa11 (this one)');
-      expect(text).toMatch(/🔒 src\/a\.ts — api work \(claude-aa11\) · TASK-1 · until \d\d:\d\d/);
+      expect(text).toMatch(/🔒 api work \(claude-aa11\) · TASK-1 · until \d\d:\d\d\n {3}src\/a\.ts\n {3}resource:db/);
       expect(w.board('other').claims).toEqual([]);
 
       write([c('claude-bb22', 'old.ts')]);
       await until(() => events.length === 2);
       expect(events[1].line).toBe('🔓 api work released src/a.ts, resource:db, resource:port:5180');
 
-      // an owner that dies drops out without any file change
+      // an owner that dies is reported as lost, without any file change
       fs.writeFileSync(path.join(dir, 'peers', 'claude-bb22.json'), JSON.stringify({ name: 'claude-bb22', pid: 2 ** 22 + 999 }));
       await until(() => events.length === 3);
-      expect(events[2].line).toBe('🔓 web released old.ts');
+      expect(events[2].line).toBe('⌛ web lost (expired or owner gone) old.ts');
     } finally { w.stop(); }
 
     // posted through the coalescer: events of one topic within the gap are one post
@@ -287,3 +289,54 @@ describe('claims on the board', () => {
     expect(typeof createServer).toBe('function');
   });
 });
+
+describe('board output', () => {
+  it('stays within Telegram limits with 60+ claims, grouped by owner, with a "more" line', async () => {
+    const { boardText, chunk } = await import('./telegram.js');
+    const claims = Array.from({ length: 70 }, (_, i) => ({ path: `packages/some/deep/dir/${'x'.repeat(100)}${i}.ts`, owner: i % 2 ? 'claude-aa11' : 'claude-bb22', ownerTitle: i % 2 ? 'api' : 'web', task: 'T'.repeat(200), expires: new Date(Date.now() + 3600_000).toISOString(), project: 'p' }));
+    const text = boardText({ peers: [], claims }, undefined);
+    expect(text).toContain('…and 20 more (cchub board for all)');
+    expect(text.match(/🔒/g)).toHaveLength(2); // one header per owner
+    for (const part of chunk(text, 3800)) expect(part.length).toBeLessThanOrEqual(4096);
+    expect(boardText({ peers: [], claims: claims.slice(0, 3) }, undefined)).not.toContain('more');
+  });
+
+  it('cleans agent-written text in board() and peers()', async () => {
+    const { BridgeWatcher } = await import('./bridge.js');
+    const root = tmp('cchub-clean-');
+    const dir = path.join(root, '.agent-bridge');
+    fs.mkdirSync(path.join(dir, 'peers'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'messages.jsonl'), '');
+    fs.writeFileSync(path.join(dir, 'peers', 'claude-aa11.json'), JSON.stringify({ name: 'claude-aa11', pid: process.pid, label: 'x\u001b]0;pwn\u0007y' }));
+    fs.writeFileSync(path.join(dir, 'locks.json'), JSON.stringify({ claims: [{ path: 'src/\u001b]0;X\u0007a.ts', owner: 'claude-aa11', task: 'a\u001b[2Jb', expires: new Date(Date.now() + 60_000).toISOString() }] }));
+    const w = new BridgeWatcher({ list: () => [fakeSession('aa11', { cwd: root })], send: async () => {}, log: () => {} });
+    const b = w.board();
+    // eslint-disable-next-line no-control-regex
+    expect(JSON.stringify(b)).not.toMatch(/\\u00[01][0-9a-f]|\\u007f/);
+    expect(b.claims[0].task).toBe('a [2Jb');
+  });
+
+  it('reports an expired claim or a dead owner as lost, not released', async () => {
+    const { BridgeWatcher } = await import('./bridge.js');
+    const root = tmp('cchub-lapse-');
+    const dir = path.join(root, '.agent-bridge');
+    fs.mkdirSync(path.join(dir, 'peers'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'messages.jsonl'), '');
+    fs.writeFileSync(path.join(dir, 'peers', 'claude-aa11.json'), JSON.stringify({ name: 'claude-aa11', pid: process.pid }));
+    const locks = path.join(dir, 'locks.json');
+    const c = (p: string, ms: number) => ({ path: p, owner: 'claude-aa11', task: '', expires: new Date(Date.now() + ms).toISOString() });
+    fs.writeFileSync(locks, JSON.stringify({ claims: [c('a.ts', 400), c('b.ts', 3600_000)] }));
+    const w = new BridgeWatcher({ list: () => [fakeSession('aa11', { cwd: root, title: 'api' })], send: async () => {}, log: () => {} }, { pollMs: 20 });
+    const events: any[] = [];
+    w.on('claim-event', (e) => events.push(e));
+    w.start();
+    try {
+      for (let i = 0; i < 300 && !events.length; i++) await new Promise((r) => setTimeout(r, 10));
+      expect(events[0].line).toBe('⌛ api lost (expired or owner gone) a.ts');
+      fs.writeFileSync(locks, JSON.stringify({ claims: [] })); // a real release
+      for (let i = 0; i < 300 && events.length < 2; i++) await new Promise((r) => setTimeout(r, 10));
+      expect(events[1].line).toBe('🔓 api released b.ts');
+    } finally { w.stop(); }
+  });
+});
+

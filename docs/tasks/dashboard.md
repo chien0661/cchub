@@ -1,6 +1,6 @@
 # Task Tracking Dashboard
 
-**Last Updated**: 2026-11-26 11:57:16 (auto-generated)
+**Last Updated**: 2026-11-26 11:59:43 (auto-generated)
 
 > **⚠️ Note**: This file is auto-generated. Do not edit manually.
 > To update task status, use: `/task-status TASK-ID STATUS`
@@ -13,7 +13,7 @@
 | Metric | Count |
 |--------|-------|
 | **Total Tasks** | 1 |
-| **IN_PROGRESS** | 1 |
+| **IN_REVIEW** | 1 |
 
 ### By Priority
 
@@ -29,7 +29,7 @@
 
 ### 🔴 High Priority
 
-#### IN_PROGRESS
+#### IN_REVIEW
 
 - **[TASK-001](tasks/TASK-001/task.md)** - Sessions in the hub talk to each other and split work
   - **Assigned**: Unassigned

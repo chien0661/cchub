@@ -121,6 +121,9 @@ export interface BridgeClaim { path: string; owner: string; task?: string; ts?: 
 
 const readLocks = (file: string): BridgeClaim[] => { try { return readJson<{ claims?: BridgeClaim[] }>(file, {}).claims ?? []; } catch { return []; } };
 
+/** Every claim in locks.json, also expired ones and those of dead owners. */
+export const readRawClaims = (root: string): BridgeClaim[] => readLocks(locksFile(root));
+
 export const locksFile = (root: string) => path.join(bridgeDir(root), 'locks.json');
 
 /** Claims that still count: not expired and the owner's process is alive (same rule as agent-bridge's validClaim). */
