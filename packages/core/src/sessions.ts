@@ -459,6 +459,30 @@ export async function stopProcess(pid: number, timeoutMs = 10_000): Promise<void
 }
 
 /** Registered project containing dir (deepest match), else an ad-hoc name for the folder. */
+/**
+ * Folder a Claude conversation was started in, read from its transcript
+ * (~/.claude/projects/<dir>/<id>.jsonl). Undefined when the transcript is not found.
+ */
+export function conversationCwd(sessionId: string): string | undefined {
+  if (!/^[\w-]+$/.test(sessionId)) return undefined;
+  const root = path.join(process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'), 'projects');
+  let dirs: string[] = [];
+  try { dirs = fs.readdirSync(root); } catch { return undefined; }
+  for (const d of dirs) {
+    const file = path.join(root, d, `${sessionId}.jsonl`);
+    let fd: number;
+    try { fd = fs.openSync(file, 'r'); } catch { continue; }
+    try {
+      const buf = Buffer.alloc(256 * 1024);
+      const n = fs.readSync(fd, buf, 0, buf.length, 0);
+      for (const line of buf.subarray(0, n).toString('utf8').split('\n')) {
+        try { const cwd = JSON.parse(line).cwd; if (typeof cwd === 'string' && cwd) return cwd; } catch { /* partial line */ }
+      }
+    } finally { fs.closeSync(fd); }
+  }
+  return undefined;
+}
+
 export function projectForDir(dir: string): { name: string; registered: boolean } {
   const abs = path.resolve(dir);
   const hit = listProjects()
