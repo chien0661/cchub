@@ -668,7 +668,7 @@ describe('launchSession with agent-bridge', () => {
     const plain = fakeTmux();
     const s1 = launchSession(cfg, plain.tmux, 'bridged', { title: 'api work' });
     const c1 = plain.calls[0];
-    expect(flag(c1.command, '--mcp-config')).toBe(bridgeMcpFile());
+    expect(c1.command).toContain(`--mcp-config=${bridgeMcpFile()}`);
     expect(JSON.parse(fs.readFileSync(bridgeMcpFile(), 'utf8')).mcpServers['agent-bridge']).toEqual({ command: process.execPath, args: [bridgeServerFile()] });
     expect(c1.env).toMatchObject({ AGENT_NAME: 'claude', AGENT_TAG: s1.id, AGENT_BRIDGE_DIR: path.join(repo, '.agent-bridge'), CCHUB_SESSION: s1.id });
     expect(JSON.parse(fs.readFileSync(path.join(process.env.CCHUB_HOME!, 'bridge-settings.json'), 'utf8')).permissions.allow).toContain('mcp__agent-bridge__*');
@@ -693,7 +693,7 @@ describe('launchSession with agent-bridge', () => {
     upsertProject({ name: 'nobridge', path: dir, plugins: [], addedAt: '' });
     const t = fakeTmux();
     launchSession({ ...loadConfig(), claudeCommand: 'claude' }, t.tmux, 'nobridge');
-    expect(t.calls[0].command).not.toContain('--mcp-config');
+    expect(t.calls[0].command.some((a) => a.startsWith('--mcp-config'))).toBe(false);
     expect(t.calls[0].env.AGENT_NAME).toBeUndefined();
     expect(fs.existsSync(bridgeMcpFile())).toBe(false);
   });

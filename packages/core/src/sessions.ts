@@ -403,7 +403,7 @@ export function launchSession(cfg: HubConfig, tmux: Tmux, projectName: string, o
   };
   const telegram = !!(cfg.telegram.token || cfg.link);
   const prompt = sessionSystemPrompt({ telegram, bridge: !!mcpFile, title });
-  const cmd = [cfg.claudeCommand, '--settings', settingsFile, ...(mcpFile ? ['--mcp-config', mcpFile] : []), ...(prompt ? ['--append-system-prompt', prompt] : []), ...(opts.resume ? ['--resume', opts.resume] : opts.continueLast ? ['--continue'] : []), ...(opts.claudeArgs ?? [])];
+  const cmd = [cfg.claudeCommand, '--settings', settingsFile, ...(mcpFile ? [`--mcp-config=${mcpFile}`] : []), ...(prompt ? ['--append-system-prompt', prompt] : []), ...(opts.resume ? ['--resume', opts.resume] : opts.continueLast ? ['--continue'] : []), ...(opts.claudeArgs ?? [])];
   const tSession = tmuxName(project.name);
   const window = `s-${id}`; // non-numeric so tmux never reads it as a window index
   tmux.newWindow(tSession, window, cwd, env, cmd);
