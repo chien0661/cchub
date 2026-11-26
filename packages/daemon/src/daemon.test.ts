@@ -541,13 +541,14 @@ describe('agent-bridge between sessions', () => {
     fs.writeFileSync(file, JSON.stringify({ id: 'old', ts: '', from: 'opencode', to: 'all', body: 'before start' }) + '\n');
     const list = sessions.map((id, i) => fakeSession(id, { cwd: root, status: 'idle', createdAt: `2026-01-0${i + 1}T00:00:00Z` }));
     const sent: [string, string][] = [];
-    const w = new BridgeWatcher({ list: () => list, send: async (s, t) => { sent.push([s.id, t]); }, log: () => {} }, { batchMs: 30, pollMs: 20, ...opts });
+    const dialogs = new Set<string>();
+    const w = new BridgeWatcher({ list: () => list, send: async (s, t) => { sent.push([s.id, t]); }, dialogOpen: (s) => dialogs.has(s.id), log: () => {} }, { batchMs: 30, pollMs: 20, ...opts });
     const events: any[] = [];
     w.on('peer-message', (m) => events.push(m));
     const post = (from: string, to: string, body: string) =>
       fs.appendFileSync(file, JSON.stringify({ id: Math.random().toString(16).slice(2, 10), ts: new Date().toISOString(), from, to, type: 'info', body }) + '\n');
     w.start();
-    return { w, list, sent, events, post, file, root };
+    return { w, list, sent, events, post, file, root, dialogs };
   }
 
   it('routes direct, broadcast (not back to the sender) and plain "claude" to the oldest session, tailing from the end', async () => {
@@ -594,6 +595,19 @@ describe('agent-bridge between sessions', () => {
       expect(sent).toEqual([]);
       post('claude-aa11', 'claude-bb22', 'unread one');
       await until(() => sent.length === 1);
+      expect(sent[0][0]).toBe('bb22');
+    } finally { w.stop(); }
+  });
+
+  it('holds a nudge while a dialog is on screen even if the status says idle', async () => {
+    const { w, sent, post, dialogs } = await setup();
+    try {
+      dialogs.add('bb22'); // e.g. the auto-mode setup screen: no notification, status stays idle
+      post('claude-aa11', 'claude-bb22', 'hello');
+      await wait(200);
+      expect(sent).toEqual([]);
+      dialogs.delete('bb22');
+      await until(() => sent.length === 1); // the poll retries held nudges
       expect(sent[0][0]).toBe('bb22');
     } finally { w.stop(); }
   });

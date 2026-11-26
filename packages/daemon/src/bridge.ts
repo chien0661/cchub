@@ -27,6 +27,8 @@ export interface BridgeDeps {
   list(): Session[];
   /** Types text + Enter into the session's tmux window. */
   send(s: Session, text: string): Promise<unknown>;
+  /** True while a Claude Code dialog is on screen (some send no notification, so status can still say idle). */
+  dialogOpen?(s: Session): boolean;
   log?: (...a: unknown[]) => void;
 }
 
@@ -215,7 +217,7 @@ export class BridgeWatcher extends EventEmitter<{ 'peer-message': [PeerMessage];
     if (!msgs?.length || !s) { this.queue.delete(id); this.held.delete(id); return; }
     if (this.isMuted(id)) { this.log(`muted ${id}: dropped nudge for ${msgs.length} message(s)`); this.queue.delete(id); this.held.delete(id); return; }
     // `waiting` = a dialog is open; `starting` = maybe the trust dialog. Working/idle are fine.
-    if (s.status === 'waiting' || s.status === 'starting') { this.held.add(id); return; }
+    if (s.status === 'waiting' || s.status === 'starting' || this.deps.dialogOpen?.(s)) { this.held.add(id); return; }
     this.held.delete(id);
     this.queue.delete(id);
     const now = Date.now();
