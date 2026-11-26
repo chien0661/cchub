@@ -11,6 +11,9 @@ import { bridgeName, isBroadcast, mailboxFile, mailboxSize, readClaims, readMail
 /** A message between sessions, for Telegram: ids are CCHub session ids on this machine. */
 export interface PeerMessage { from: string; to: string; body: string; project: string; fromId?: string; toIds: string[]; /** Set for a loop-guard notice: shown as is, in the topics of `fromId` and `toIds`. */ notice?: string }
 
+/** A mailbox line addressed to a peer that is not on this machine (or a broadcast): the hub forwards it to the machines that run the project. */
+export interface RelayEvent { project: string; msg: BridgeMessage }
+
 /** Claims were taken or released in a project: one line for the topics of `ids` (sessions on this machine). */
 export interface ClaimEvent { project: string; ids: string[]; line: string }
 
@@ -73,7 +76,7 @@ export function nudgeText(msgs: Queued[]): string {
 /** Mirror line for Telegram. */
 export const peerLine = (m: Pick<PeerMessage, 'from' | 'to' | 'body'>) => `↔️ ${safeName(m.from)} → ${safeName(m.to)}: ${oneLine(m.body, 300)}`;
 
-export class BridgeWatcher extends EventEmitter<{ 'peer-message': [PeerMessage]; 'claim-event': [ClaimEvent] }> {
+export class BridgeWatcher extends EventEmitter<{ 'peer-message': [PeerMessage]; 'claim-event': [ClaimEvent]; relay: [RelayEvent] }> {
   private roots = new Map<string, Root>();
   private queue = new Map<string, Queued[]>();
   private timers = new Map<string, NodeJS.Timeout>();
@@ -185,8 +188,15 @@ export class BridgeWatcher extends EventEmitter<{ 'peer-message': [PeerMessage];
     else if (to === 'claude') rcpt = live.filter((x) => x.id !== sender?.id).sort((a, b) => a.createdAt.localeCompare(b.createdAt)).slice(0, 1); // opencode -> oldest session
     else { const id = sessionIdOfPeer(to); rcpt = live.filter((s) => s.id.toLowerCase() === id); }
     if (to === 'claude' && !rcpt.length) this.log(`dropped ${m.id}: ${m.from} -> claude, no other live session`);
+    // fleet relay: a peer on another machine (claude-<id> that is not here) or everyone. Lines that came from
+    // another machine (origin) are never forwarded again, so a relay cannot echo.
+    const peerId = sessionIdOfPeer(to);
+    if (!m.origin && (isBroadcast(to) || (peerId && !here.some((s) => s.id.toLowerCase() === peerId))) && (live[0] ?? here[0])) {
+      this.emit('relay', { project: (live[0] ?? here[0]).project, msg: m });
+    }
     if (!sender && !rcpt.length) return; // not ours (opencode <-> opencode)
-    this.emit('peer-message', { from: safeName(m.from), to: safeName(m.to), body: oneLine(m.body, 300), project: (sender ?? rcpt[0]).project, fromId: sender?.id, toIds: rcpt.map((s) => s.id) });
+    // a relayed line was already mirrored by the fleet (origin side + the hub's note for remote recipients)
+    if (!m.origin) this.emit('peer-message', { from: safeName(m.from), to: safeName(m.to), body: oneLine(m.body, 300), project: (sender ?? rcpt[0]).project, fromId: sender?.id, toIds: rcpt.map((s) => s.id) });
     for (const s of rcpt) this.enqueue(s, { from: m.from, to, body: m.body });
   }
 

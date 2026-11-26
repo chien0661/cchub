@@ -16,7 +16,7 @@ export const bridgeServerFile = () => path.join(paths.mcpServers, 'agent-bridge-
 export const bridgeClaimsModule = () => process.env.CCHUB_BRIDGE_CLAIMS || path.join(path.dirname(bridgeServerFile()), 'claims.mjs');
 
 /** One line of messages.jsonl. `to` is a peer name, "all" or "*". */
-export interface BridgeMessage { id: string; ts: string; from: string; to: string; type?: string; body: string; thread?: string }
+export interface BridgeMessage { id: string; ts: string; from: string; to: string; type?: string; body: string; thread?: string; reply_to?: string; files?: string[]; task?: string; /** Machine the line came from (set by the fleet relay; such lines are never forwarded again). */ origin?: string }
 
 /** Peer name agent-bridge derives from AGENT_NAME=claude + AGENT_TAG=<session id>. */
 export const bridgeName = (sessionId: string) => `claude-${sessionId}`.toLowerCase();
@@ -157,4 +157,57 @@ export function releaseClaims(root: string, owner: string): number {
     if (keep.length !== claims.length) fs.writeFileSync(file, JSON.stringify({ claims: keep }, null, 1));
     return claims.length - keep.length;
   } catch { return 0; } finally { try { fs.unlinkSync(lf); } catch { /* gone */ } }
+}
+
+
+/** Append one JSON line to a project's mailbox, the way agent-bridge's send_message does (one O_APPEND write). */
+export function appendMailbox(root: string, msg: BridgeMessage): void {
+  fs.mkdirSync(bridgeDir(root), { recursive: true });
+  fs.appendFileSync(mailboxFile(root), JSON.stringify(msg) + '\n');
+}
+
+/** Ids of the messages in the last `bytes` of a mailbox (for relay dedup after a restart). */
+export function recentMailboxIds(root: string, bytes = 256 * 1024): string[] {
+  const file = mailboxFile(root);
+  let size: number;
+  try { size = fs.statSync(file).size; } catch { return []; }
+  const start = Math.max(0, size - bytes);
+  const fd = fs.openSync(file, 'r');
+  let text: string;
+  try { const buf = Buffer.alloc(size - start); fs.readSync(fd, buf, 0, buf.length, start); text = buf.toString('utf8'); } finally { fs.closeSync(fd); }
+  const ids: string[] = [];
+  for (const line of text.split('\n').slice(start ? 1 : 0)) { try { const id = JSON.parse(line)?.id; if (typeof id === 'string') ids.push(id); } catch { /* partial line */ } }
+  return ids;
+}
+
+/** A session of the same project on another machine, as agent-bridge's list_peers shows it. */
+export interface RemotePeer { name: string; machine: string; title?: string; status?: string; updatedAt: string }
+export const remotePeersFile = (root: string) => path.join(bridgeDir(root), 'remote-peers.json');
+
+export function readRemotePeers(root: string): RemotePeer[] {
+  const j = readJson<{ peers?: RemotePeer[] }>(remotePeersFile(root), {});
+  return Array.isArray(j.peers) ? j.peers : [];
+}
+
+/** Write remote-peers.json atomically (tmp + rename: the MCP server reads it on every call). Skips the write when nothing but timestamps changed. */
+export function writeRemotePeers(root: string, peers: RemotePeer[]): boolean {
+  const strip = (l: RemotePeer[]) => JSON.stringify(l.map(({ updatedAt: _u, ...p }) => p));
+  const file = remotePeersFile(root);
+  if (fs.existsSync(file) ? strip(readRemotePeers(root)) === strip(peers) : !peers.length) return false;
+  fs.mkdirSync(bridgeDir(root), { recursive: true });
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify({ peers }, null, 1));
+  fs.renameSync(tmp, file);
+  return true;
+}
+
+/** Git toplevel (real path) and current branch of a folder; undefined outside a repo or on a detached HEAD. */
+export function gitCheckout(dir: string): { top: string; branch: string } | undefined {
+  try {
+    const t = run('git', ['-C', dir, 'rev-parse', '--show-toplevel']);
+    if (t.code !== 0) return undefined;
+    const b = run('git', ['-C', dir, 'symbolic-ref', '--short', '-q', 'HEAD']); // works before the first commit too
+    if (b.code !== 0 || !b.stdout.trim()) return undefined;
+    return { top: fs.realpathSync(t.stdout.trim()), branch: b.stdout.trim() };
+  } catch { return undefined; }
 }

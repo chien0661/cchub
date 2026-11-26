@@ -237,6 +237,30 @@ cchub library status    # còn gì chưa push/pull
 - Sau `push`, hub bảo mọi máy đang online `pull`. Nếu node là bên push thì hub cũng tự pull. Trên Telegram, `/libsync` kéo kho mới về mọi máy.
 - Hai máy cùng sửa một file thì `pull` dừng lại và báo xung đột, không tự gộp. Khi đó cần sửa tay trong `~/.cchub/library`.
 
+## Các session làm việc cùng nhau
+
+Mọi session CCHub chạy kèm MCP **agent-bridge** (từ kho `mcp-servers/agent-bridge-server`, cần bản 1.2.0 cho GĐ3). Mỗi session có tên `claude-<id>`; các session cùng dự án thấy nhau bằng `list_peers`, nhắn nhau bằng `send_message`, và chia việc bằng `claim_files`.
+
+**Nhắn tin (GĐ1).** Daemon theo dõi hộp thư `.agent-bridge/messages.jsonl` của dự án và gõ một dòng nhắc vào tmux của người nhận (Claude Code xếp hàng input khi đang bận; không bao giờ gõ khi đang có hộp thoại). Mỗi tin hiện ở topic Telegram của cả hai bên dưới dạng `↔️ a → b: …`.
+- `/peers [on|off]`: xem các session cùng dự án; `off` tắt dòng mirror. CLI: `cchub peers [project]`.
+- `/mute <id> [phút]` và `/unmute <id>`: ngừng nhắc session đó (thư vẫn nằm trong inbox).
+- Chống vòng lặp: agent-bridge giới hạn số lượt mỗi thread (`BRIDGE_MAX_TURNS`, mặc định 6); CCHub giới hạn 6 lần nhắc mỗi cặp trong 10 phút và dừng cặp đó sau 20 lần/giờ (báo ở topic, `/unmute` để tiếp tục).
+
+**Chia việc (GĐ2).** `claim_files` trước khi sửa file dùng chung; tài nguyên dùng chung (DB, cổng, preview) claim dưới dạng `resource:<tên>`. Claim tự nhả khi session thoát hoặc bị kill.
+- `/board` (CLI: `cchub board`): các session và claim của dự án. Claim/nhả hiện thành một dòng gộp trong topic.
+- Hook chặn-một-lần (edit guard): sửa file đang bị session khác claim thì lần sửa **đầu** bị từ chối kèm lý do ("claimed by …, chưa sửa"), lần thử lại trong 10 phút sẽ qua (kèm nhắc). Chỉ cảnh báo, không khoá.
+
+**Trùng lặp (GĐ3, cùng máy).**
+- Cùng một cuộc hội thoại mở ở hai process (ví dụ terminal và CCHub): khoảng 30 giây daemon phát hiện, báo ở topic: `⚠ This conversation is also open outside CCHub (pid N, …)` kèm nút **🛑 Stop the outside copy** (chỉ dừng đúng pid đó, daemon kiểm lại pid vẫn là bản trùng).
+- `cchub adopt -l` và `/adopt` không còn ẩn các process này: chúng hiện với dấu `⚠ duplicate of <id>`. Dừng bằng `cchub adopt --stop-duplicate <pid>` (hoặc nút trong `/adopt`). `adopt <pid>` từ chối bản trùng, không kill gì.
+- Hai session cùng repo + cùng branch mà không dùng worktree: khi tạo (`cchub s new`, `cchub claude`, `/new`) có cảnh báo `⚠ <id> already works on <repo>@<branch> here; use a worktree (wt) …`. Chỉ cảnh báo, không chặn; thư mục không phải git thì bỏ qua.
+
+**Nhiều máy (GĐ3).** Các session cùng **tên dự án** trên các máy khác nhau (hub + node) cũng nhắn được nhau:
+- Tin gửi tới `claude-<id>` không ở máy này, hoặc broadcast (`all`/`*`), được node chuyển lên hub; hub gửi tới máy sở hữu session đó (broadcast: mọi máy khác có dự án). Máy nhận ghi vào hộp thư của mình với cùng `id` và `origin: <máy>`, rồi nhắc người nhận như bình thường. Dòng có `origin` không bao giờ được chuyển tiếp lần nữa; mỗi id chỉ ghi một lần.
+- Hub ghi `remote-peers.json` (tên, máy, tiêu đề, trạng thái) vào thư mục bridge của mỗi máy khi danh sách session thay đổi, nên `list_peers` hiện thêm các peer `(remote: <máy>)`.
+- **Claim không được chuyển giữa các máy** (mỗi máy có checkout riêng): hãy nhắn nhau để chia việc.
+- Cần máy hub chạy bản mới (node cũ không hiểu các method mới, hub bỏ qua và ghi log).
+
 ## Phát triển
 
 ```bash

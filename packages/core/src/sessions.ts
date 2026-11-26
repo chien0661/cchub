@@ -295,6 +295,7 @@ Other Claude sessions of this project may run at the same time (agent-bridge MCP
 - At start call set_identity with label${title ? ` "${title}"` : ''}; update it when you know your task.
 - Before large or shared work call list_peers; if someone overlaps, agree who does what with send_message before editing.
 - Before editing shared files call claim_files on them. Claim shared runtime things as resource:<name> (resource:db, resource:port:5180, resource:preview). Call release_files when done. A warning that a file is claimed by another session means: coordinate with send_message first.
+- Peers marked (remote: <machine>) run on another machine: messages reach them, but claims are not shared across machines (different checkouts).
 - Answer a message with send_message(reply_to=<its id>) so the thread's turn limit applies. Keep messages short; name files by path. Never reply to plain acknowledgements (ok, thanks, done): silence ends the thread.
 - A typed line "[agent-bridge] … call read_inbox" means: call read_inbox and act on it.`;
 }
@@ -485,6 +486,9 @@ export interface ExternalSession {
   startedAt?: string;
   /** Args worth keeping when it is restarted under CCHub (permission mode, model, extra dirs). */
   args: string[];
+  /** Set when a live CCHub session runs the same conversation: this process is a second copy of it. */
+  duplicateOf?: string;
+  tty?: string;
 }
 
 const claudeSessionsDir = () => path.join(process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'), 'sessions');
@@ -510,30 +514,74 @@ export function keepClaudeArgs(argv: string[]): string[] {
   return out;
 }
 
-/**
- * Interactive Claude processes on this machine that CCHub does not own.
- * Source: ~/.claude/sessions/<pid>.json, written by Claude Code for every running session.
- */
-export function externalSessions(ownedClaudeIds: Set<string> = new Set()): ExternalSession[] {
+/** A live Claude process from ~/.claude/sessions/<pid>.json, with the CCHub session it belongs to (if any). */
+export interface ClaudeProcess extends ExternalSession {
+  /** CCHUB_SESSION in the process environment: it was started by a CCHub daemon (a nested or background Claude inherits it too). */
+  cchubId?: string;
+  /** Started with CCHub's --settings file (the daemon's own sessions). */
+  viaCchub: boolean;
+}
+
+/** CCHUB_SESSION of a process, read from /proc/<pid>/environ (unreadable or not linux: undefined). */
+function cchubEnv(pid: number): string | undefined {
+  try {
+    for (const kv of fs.readFileSync(`/proc/${pid}/environ`, 'utf8').split('\0')) if (kv.startsWith('CCHUB_SESSION=')) return kv.slice(14) || undefined;
+  } catch { /* other user's process, or not linux */ }
+  return undefined;
+}
+
+/** The terminal a process runs in (/dev/pts/3), if it has one and we may read it. */
+export function ttyOf(pid: number): string | undefined {
+  try { const t = fs.readlinkSync(`/proc/${pid}/fd/0`); return t.startsWith('/dev/') ? t : undefined; } catch { return undefined; }
+}
+
+/** Every live interactive/background Claude process on this machine, CCHub's own included. */
+export function claudeProcesses(): ClaudeProcess[] {
   let files: string[];
   try { files = fs.readdirSync(claudeSessionsDir()).filter((f) => /^\d+\.json$/.test(f)); } catch { return []; }
-  const out: ExternalSession[] = [];
+  const out: ClaudeProcess[] = [];
   for (const f of files) {
     const info = readJson<any>(path.join(claudeSessionsDir(), f), null);
     if (!info?.pid || !info.sessionId || !info.cwd) continue;
     if (info.kind && info.kind !== 'interactive' && info.kind !== 'bg') continue;
-    if (!alive(info.pid) || ownedClaudeIds.has(info.sessionId)) continue;
+    if (!alive(info.pid)) continue;
     let argv: string[] = [];
     try { argv = fs.readFileSync(`/proc/${info.pid}/cmdline`, 'utf8').split('\0').filter(Boolean); } catch { /* not linux */ }
     // pid reused by something else? (the native install runs as ~/.local/share/claude/versions/<ver>)
     if (argv.length && !argv.some((a) => /claude/.test(a))) continue;
-    if (argv.some((a) => a === bridgeSettingsFile())) continue; // started by a CCHub daemon
     out.push({
       pid: info.pid, sessionId: info.sessionId, cwd: info.cwd, status: info.status, name: info.name, kind: info.kind,
       startedAt: info.startedAt ? new Date(info.startedAt).toISOString() : undefined, args: keepClaudeArgs(argv.slice(1)),
+      viaCchub: argv.some((a) => a === bridgeSettingsFile()), cchubId: cchubEnv(info.pid),
     });
   }
   return out.sort((a, b) => (b.startedAt ?? '').localeCompare(a.startedAt ?? ''));
+}
+
+const asExternal = ({ cchubId: _c, viaCchub: _v, ...e }: ClaudeProcess): ExternalSession => e;
+
+/**
+ * Interactive Claude processes on this machine that CCHub does not own.
+ * Source: ~/.claude/sessions/<pid>.json, written by Claude Code for every running session.
+ * Processes whose conversation is in `ownedClaudeIds` are left out.
+ */
+export function externalSessions(ownedClaudeIds: Set<string> = new Set()): ExternalSession[] {
+  return claudeProcesses().filter((p) => !p.viaCchub && !ownedClaudeIds.has(p.sessionId)).map(asExternal);
+}
+
+/**
+ * Processes running a conversation that a live CCHub session also runs, other than that session's own
+ * process: two copies would write the same history. `live` maps Claude conversation id -> CCHub session id.
+ * A process is the session's own when it was started with CCHub's --settings or carries that session's CCHUB_SESSION.
+ */
+export function duplicateProcesses(live: Map<string, string>): (ExternalSession & { duplicateOf: string })[] {
+  const out: (ExternalSession & { duplicateOf: string })[] = [];
+  for (const p of claudeProcesses()) {
+    const owner = live.get(p.sessionId);
+    if (!owner || p.viaCchub || p.cchubId === owner) continue;
+    out.push({ ...asExternal(p), duplicateOf: owner, tty: ttyOf(p.pid) });
+  }
+  return out;
 }
 
 /** Ask a Claude process to exit (SIGTERM, then SIGKILL) and wait until it is gone. */

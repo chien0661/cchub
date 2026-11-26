@@ -2,7 +2,7 @@
 id: TASK-001
 type: feature
 title: Sessions in the hub talk to each other and split work
-status: IN_PROGRESS
+status: IN_REVIEW
 priority: High
 assigned: Unassigned
 created: 2026-11-26
@@ -41,8 +41,8 @@ The library already has **agent-bridge**: an MCP server (`~/.cchub/library/mcp-s
 - [x] Work split: `claim_files` before editing shared paths. Shared resources (DB, ports, preview servers) are claimed as `resource:<name>`. Claims are released when the session exits or is killed.
 - [x] A PreToolUse hook warns (it does not block by default) when Edit or Write touches a path claimed by another live session.
 - [x] `/board` in a topic shows the project's claims and peers. Claims and releases are summarised in the project's topics.
-- [ ] Duplicate detection: two processes on one conversation, or two sessions on one repo and branch without a worktree, produce a warning on Telegram and in `adopt -l` / `/adopt`.
-- [ ] Cross-machine (phase 3): the hub relays bridge messages between nodes of the same project.
+- [x] Duplicate detection: two processes on one conversation, or two sessions on one repo and branch without a worktree, produce a warning on Telegram and in `adopt -l` / `/adopt`.
+- [x] Cross-machine (phase 3): the hub relays bridge messages between nodes of the same project.
 
 ## Acceptance Criteria
 

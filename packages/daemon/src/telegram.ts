@@ -177,6 +177,17 @@ async function downloadFile(bot: Bot, token: string, fileId: string, name?: stri
   return { name: name ?? path.basename(f.file_path), data };
 }
 
+/** Topic warning for a second process on a CCHub session's conversation. */
+export const dupText = (pid: number, where: string) => `⚠ This conversation is also open outside CCHub (pid ${pid}, ${where}). Two copies write the same history.`;
+/** Callback data dup:<machine>:<id>:<pid> (≤ 64 bytes; parsed from the right). */
+export const dupKeyboard = (machine: string, id: string, pid: number) => new InlineKeyboard().text('🛑 Stop the outside copy', `dup:${machine}:${id}:${pid}`);
+export function parseDupData(rest: string): { machine: string; id: string; pid: number } | undefined {
+  const i = rest.lastIndexOf(':');
+  const pid = Number(rest.slice(i + 1));
+  const { machine, id } = splitKey(rest.slice(0, i));
+  return i > 0 && Number.isInteger(pid) && pid > 0 && machine && id ? { machine, id, pid } : undefined;
+}
+
 function ago(iso?: string): string {
   if (!iso) return 'never';
   const m = Math.round((Date.now() - Date.parse(iso)) / 60000);
@@ -362,6 +373,12 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
       const out = mirror.add(key, e.line);
       if (out) void mirrorPost(key, out);
     }
+  });
+  // the same conversation open in a second process: tell the topic, offer to stop the outside copy
+  fleet.on('duplicate', (machine, d) => {
+    const s = fleet.find(`${machine}:${d.id}`);
+    if (!s) return;
+    void sendToSession(s, dupText(d.pid, d.tty ?? d.cwd), { reply_markup: dupKeyboard(machine, d.id, d.pid) });
   });
   fleet.on('peer-message', (machine, m) => {
     if (m.notice) { // loop guard: always shown, with sound
@@ -681,7 +698,7 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
         node = hits[0];
       }
       const s = await node.create(project, { worktree: args.includes('wt'), claudeArgs: mode ? ['--permission-mode', mode] : [] });
-      await ctx.reply(`⏳ Started ${s.id} for ${project}${multi() ? ` on ${node.machine}` : ''}. Look for its topic.`);
+      await ctx.reply(`⏳ Started ${s.id} for ${project}${multi() ? ` on ${node.machine}` : ''}. Look for its topic.${s.warning ? `\n${s.warning}` : ''}`);
     } catch (e: any) {
       await ctx.reply(`❌ ${e.message}`);
     }
@@ -830,6 +847,11 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
         any = true;
         const busy = e.status === 'busy';
         const where = multi() ? `[${g.n.machine}] ` : '';
+        if (e.duplicateOf) {
+          await ctx.reply(`⚠ ${where}duplicate of ${e.duplicateOf}: ${e.name ?? e.sessionId.slice(0, 8)} — ${e.status ?? '?'}\n${e.tty ?? e.cwd}\npid ${e.pid}, started ${ago(e.startedAt)}\n\nThis conversation also runs as CCHub session ${e.duplicateOf}. Two copies write the same history.`,
+            { reply_markup: dupKeyboard(g.n.machine, e.duplicateOf, e.pid) });
+          continue;
+        }
         await ctx.reply(
           `💻 ${where}${e.name ?? e.sessionId.slice(0, 8)} — ${e.status ?? '?'}\n${e.cwd}\npid ${e.pid}, started ${ago(e.startedAt)}${e.args.length ? `\n${e.args.join(' ')}` : ''}` +
           `\n\nTake over: the terminal copy is stopped and the same conversation continues here + in tmux (cchub s attach).${busy ? '\n⚠ It is working right now; taking over loses the current turn.' : ''}`,
@@ -951,7 +973,7 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
         const { machine, id: project } = splitKey(rest);
         await ctx.answerCallbackQuery({ text: `Starting ${project}…` });
         const s = await fleet.node(machine).create(project, {});
-        await ctx.reply(`⏳ Started ${s.id} for ${project}${multi() ? ` on ${machine}` : ''}. Look for its topic.`);
+        await ctx.reply(`⏳ Started ${s.id} for ${project}${multi() ? ` on ${machine}` : ''}. Look for its topic.${s.warning ? `\n${s.warning}` : ''}`);
         return;
       }
       if (kind === 'perm') {
@@ -986,6 +1008,17 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
           const s = await fleet.node(machine).adopt(pid, { kill: true, force: true });
           await ctx.editMessageReplyMarkup().catch(() => {});
           await ctx.reply(`📥 Now session ${s.id} (${s.project}). Look for its topic; in a terminal: cchub s attach ${s.id}`);
+        } catch (e: any) { await ctx.reply(`❌ ${e.message}`); }
+        return;
+      }
+      if (kind === 'dup') {
+        const d = parseDupData(rest);
+        if (!d) return ctx.answerCallbackQuery({ text: 'Bad button' });
+        await ctx.answerCallbackQuery({ text: 'Stopping…' });
+        try {
+          await fleet.node(d.machine).stopDuplicate(d.pid, d.id); // the node re-checks that pid is still a duplicate of that session
+          await ctx.editMessageReplyMarkup().catch(() => {});
+          await ctx.reply(`🛑 Stopped the outside copy (pid ${d.pid}). Session ${d.id} continues here.`);
         } catch (e: any) { await ctx.reply(`❌ ${e.message}`); }
         return;
       }

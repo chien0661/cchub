@@ -85,6 +85,8 @@ export function startHub(getHub: () => HubServerConfig | undefined, fleet: Fleet
     };
     peer.on('event', (name, a) => {
       if (name === 'claim-event') { if ((a[0] as any)?.line) fleet.emit('claim-event', machine, a[0] as any); return; }
+      if (name === 'duplicate') { if ((a[0] as any)?.id) fleet.emit('duplicate', machine, a[0] as any); return; }
+      if (name === 'relay') { const e = a[0] as any; if (e?.project && e.msg) fleet.relay(machine, String(e.project), e.msg); return; }
       if (name === 'peer-message') { if ((a[0] as any)?.from) fleet.emit('peer-message', machine, a[0] as any); return; }
       const s = a[0] as Session | undefined;
       if (!s?.id) return;

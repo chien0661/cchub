@@ -6,9 +6,9 @@
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
-import { listProjects, paths, type ExternalSession, type NewSessionOptions, type Session } from '@cchub/core';
-import type { BoardInfo, ClaimEvent, PeerInfo, PeerMessage } from './bridge.js';
-import type { AdoptOptions, PermissionDecision, SessionManager } from './manager.js';
+import { bridgeName, isBroadcast, listProjects, paths, sessionIdOfPeer, type BridgeMessage, type ExternalSession, type NewSessionOptions, type RemotePeer, type Session } from '@cchub/core';
+import { oneLine, type BoardInfo, type ClaimEvent, type PeerInfo, type PeerMessage, type RelayEvent } from './bridge.js';
+import type { AdoptOptions, CreatedSession, DuplicateEvent, PermissionDecision, SessionManager } from './manager.js';
 import type { Peer } from './rpc.js';
 import { runLibraryPull, type PullSummary } from './libsync.js';
 import { planUsage, type PlanUsage } from './usage.js';
@@ -30,7 +30,8 @@ export interface NodeApi {
   readonly online: boolean;
   sessions(): Session[];
   projects(): Promise<ProjectInfo[]>;
-  create(project: string, opts?: NewSessionOptions): Promise<Session>;
+  /** The session; `warning` is set when another live session works on the same repo and branch without a worktree. */
+  create(project: string, opts?: NewSessionOptions): Promise<CreatedSession>;
   send(id: string, text: string): Promise<void>;
   keys(id: string, keys: string[]): Promise<void>;
   interrupt(id: string): Promise<void>;
@@ -48,6 +49,12 @@ export interface NodeApi {
   externals(): Promise<ExternalSession[]>;
   /** Move a terminal session into CCHub (see SessionManager.adopt). */
   adopt(ref: string | undefined, opts?: AdoptOptions): Promise<Session>;
+  /** Stop an outside process that runs the conversation of CCHub session `id`; refuses any other pid. */
+  stopDuplicate(pid: number, id?: string): Promise<{ pid: number; id: string }>;
+  /** Write a relayed bridge message (from machine `origin`) into the local mailbox of `project`; returns how many mailboxes took it. */
+  relayIn(project: string, msg: BridgeMessage, origin: string): Promise<number>;
+  /** Sessions of the same projects on other machines, for agent-bridge's list_peers. */
+  setRemotePeers(peers: (RemotePeer & { project: string })[]): Promise<void>;
   /** Claude plan usage of the account logged in on that machine. */
   usage(): Promise<PlanUsage>;
   /** Sessions (and other agent-bridge peers) of a project on that machine. */
@@ -59,7 +66,7 @@ export interface NodeApi {
 }
 
 /** Methods a hub may invoke on a node over the link. */
-export const NODE_METHODS = ['projects', 'create', 'send', 'keys', 'interrupt', 'screen', 'kill', 'resume', 'trust', 'upload', 'libraryPull', 'fetchFile', 'externals', 'adopt', 'usage', 'peers', 'board', 'mute'] as const;
+export const NODE_METHODS = ['projects', 'create', 'send', 'keys', 'interrupt', 'screen', 'kill', 'resume', 'trust', 'upload', 'libraryPull', 'fetchFile', 'externals', 'adopt', 'usage', 'peers', 'board', 'mute', 'stopDuplicate', 'relayIn', 'setRemotePeers'] as const;
 
 export function saveUpload(sessionId: string, name: string, data: Buffer): string {
   const dir = path.join(paths.home, 'uploads', sessionId.replace(/[^\w-]/g, '_'));
@@ -99,6 +106,9 @@ export class LocalNode implements NodeApi {
   async peers(project?: string) { return this.mgr.peers(project); }
   async board(project?: string) { return this.mgr.board(project); }
   async mute(id: string, minutes: number) { return this.mgr.mute(id, minutes); }
+  stopDuplicate(pid: number, id?: string) { return this.mgr.stopDuplicate(pid, id); }
+  async relayIn(project: string, msg: BridgeMessage, origin: string) { return this.mgr.relayIn(project, msg, origin); }
+  async setRemotePeers(peers: (RemotePeer & { project: string })[]) { this.mgr.setRemotePeers(peers); }
 }
 
 export class RemoteNode implements NodeApi {
@@ -115,7 +125,7 @@ export class RemoteNode implements NodeApi {
     return this.peer!.call<T>(m, a, timeoutMs);
   }
   projects() { return this.call<ProjectInfo[]>('projects', []); }
-  create(project: string, opts: NewSessionOptions = {}) { return this.call<Session>('create', [project, opts]); }
+  create(project: string, opts: NewSessionOptions = {}) { return this.call<CreatedSession>('create', [project, opts]); }
   async send(id: string, text: string) { await this.call('send', [id, text]); }
   async keys(id: string, keys: string[]) { await this.call('keys', [id, keys]); }
   async interrupt(id: string) { await this.call('interrupt', [id]); }
@@ -136,6 +146,9 @@ export class RemoteNode implements NodeApi {
   peers(project?: string) { return this.call<PeerInfo[]>('peers', [project]); }
   board(project?: string) { return this.call<BoardInfo>('board', [project]); }
   mute(id: string, minutes: number) { return this.call<{ id: string; until?: string }>('mute', [id, minutes]); }
+  stopDuplicate(pid: number, id?: string) { return this.call<{ pid: number; id: string }>('stopDuplicate', [pid, id], 30_000); }
+  relayIn(project: string, msg: BridgeMessage, origin: string) { return this.call<number>('relayIn', [project, msg, origin]); }
+  async setRemotePeers(peers: (RemotePeer & { project: string })[]) { await this.call('setRemotePeers', [peers]); }
 }
 
 export interface FleetEvents {
@@ -147,6 +160,8 @@ export interface FleetEvents {
   'peer-message': [string, PeerMessage];
   /** Claims taken or released in a project; ids are on `machine`. */
   'claim-event': [string, ClaimEvent];
+  /** A second process runs the conversation of a session; id is on `machine`. */
+  duplicate: [string, DuplicateEvent];
   /** A remote machine connected or disconnected. */
   machine: [NodeApi];
 }
@@ -161,7 +176,52 @@ export class Fleet extends EventEmitter<FleetEvents> {
   /** Set by the Telegram bot: sends a session's files/notes to its topic. */
   deliverHandler?: FleetDeliverHandler;
 
-  constructor(readonly localMachine: string) { super(); }
+  private pushed = new Map<string, string>();
+  private pushTimer?: NodeJS.Timeout;
+
+  constructor(readonly localMachine: string) {
+    super();
+    // every machine's list_peers should know the project's sessions elsewhere: refresh (debounced) when sessions or machines change
+    const later = () => { clearTimeout(this.pushTimer); this.pushTimer = setTimeout(() => void this.pushRemotePeers(), 500); this.pushTimer.unref(); };
+    this.on('session', later);
+    this.on('removed', later);
+    this.on('machine', (n) => { this.pushed.delete(n.machine); later(); }); // a reconnected node may have restarted: push again
+  }
+
+  /** Send each online machine the live sessions of the OTHER machines (changed lists only). */
+  async pushRemotePeers(): Promise<void> {
+    const online = [...this.nodes.values()].filter((n) => n.online);
+    for (const k of this.pushed.keys()) if (!online.some((n) => n.machine === k)) this.pushed.delete(k);
+    await Promise.all(online.map(async (n) => {
+      const peers = online.filter((o) => o.machine !== n.machine).flatMap((o) => o.sessions()
+        .filter((s) => s.status !== 'exited')
+        .map((s) => ({ name: bridgeName(s.id), project: s.project, machine: o.machine, title: oneLine(s.title ?? '', 80), status: s.status, updatedAt: s.updatedAt })));
+      const sig = JSON.stringify(peers.map(({ updatedAt: _u, ...p }) => p));
+      if (this.pushed.get(n.machine) === sig) return;
+      this.pushed.set(n.machine, sig);
+      try { await n.setRemotePeers(peers); } catch (e: any) { console.log(new Date().toISOString(), `remote peers for ${n.machine}: ${e.message}`); }
+    }));
+  }
+
+  /**
+   * A mailbox line `msg` of `project` written on machine `from` addresses a peer elsewhere. Forward it to every OTHER online
+   * machine that runs the project: only the owner of claude-<id> for a direct message, all of them for a broadcast. The
+   * receiving node dedups by id and writes it with origin = `from` (never trusted from the payload). Each remote recipient's
+   * topic gets its mirror line here, since the receiver's watcher stays silent for relayed lines.
+   */
+  relay(from: string, project: string, msg: BridgeMessage): void {
+    if (!msg || msg.origin) return; // already relayed once: never again
+    const to = String(msg.to).toLowerCase();
+    const id = sessionIdOfPeer(to);
+    for (const n of this.nodes.values()) {
+      if (n.machine === from || !n.online) continue;
+      const rcpt = n.sessions().filter((s) => s.project === project && s.status !== 'exited' && (isBroadcast(to) || s.id.toLowerCase() === id));
+      if (!rcpt.length) continue;
+      n.relayIn(project, msg, from).then((count) => {
+        if (count) this.emit('peer-message', n.machine, { from: String(msg.from), to: String(msg.to), body: oneLine(msg.body, 300), project, toIds: rcpt.map((s) => s.id) });
+      }).catch((e) => console.log(new Date().toISOString(), `relay ${msg.id} to ${n.machine} failed: ${e.message}`));
+    }
+  }
 
   add<T extends NodeApi>(n: T): T { this.nodes.set(n.machine, n); return n; }
 
@@ -210,6 +270,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
     mgr.on('notification', (s, x) => this.emit('notification', tag(s), x));
     mgr.on('peer-message', (m) => this.emit('peer-message', this.localMachine, m));
     mgr.on('claim-event', (e) => this.emit('claim-event', this.localMachine, e));
+    mgr.on('duplicate', (e) => this.emit('duplicate', this.localMachine, e));
+    mgr.on('relay', (e: RelayEvent) => this.relay(this.localMachine, e.project, e.msg));
     mgr.permissionHandler = (s, tool, input) => this.permissionHandler ? this.permissionHandler(tag(s), tool, input) : Promise.resolve(undefined);
     mgr.deliverHandler = (s, msg) => this.deliver(tag(s), msg);
     return n;
