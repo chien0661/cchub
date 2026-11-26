@@ -42,6 +42,23 @@ describe('SessionManager.hook', () => {
     expect(m.get('aa1').lostAt).toBeUndefined(); // Claude quit on its own: not "killed"
   });
 
+  it('queues prompts sent while Claude starts and types them once it is ready, never into the trust dialog', async () => {
+    const m = manager([fakeSession('st1')]);
+    const s = m.get('st1');
+    s.status = 'starting';
+    const typed: string[] = [];
+    (m as any).tmux.sendText = async (_t: string, text: string) => { typed.push(text); };
+    expect((await m.send('st1', 'first')).queued).toBe(true);
+    await m.send('st1', 'second');
+    expect(typed).toEqual([]);
+    await m.hook('Notification', 'st1', { notification_type: 'permission_prompt', message: 'Do you trust the files in this folder?' });
+    expect(typed).toEqual([]); // a dialog: still held
+    await m.hook('SessionStart', 'st1', { session_id: 'c-1', transcript_path: '/x.jsonl', source: 'startup' });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(typed).toEqual(['first', 'second']);
+    expect(m.get('st1').lastPrompt).toBe('second');
+  });
+
   it('marks a session whose window vanished without SessionEnd as lost', () => {
     const m = manager([]);
     m['sessions'].set('bb2', { id: 'bb2', project: 'p', title: 't', cwd: '/tmp', target: 'p:bb2', status: 'working', createdAt: '', updatedAt: '' });
