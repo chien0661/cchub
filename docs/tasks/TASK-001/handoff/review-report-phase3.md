@@ -149,3 +149,11 @@ There is one Major issue: cross-machine messages are lost silently while a node 
 1. Clear the remote peers on link close, stamp the push time, log relays dropped while disconnected, and add a test (Issue 1).
 2. Optional: the `dup:` length guard (2), and the relay size cap and field coercion (6).
 3. Rebuild, re-run the tests with `CCHUB_BRIDGE_SERVER` set, and set the status back to IN_REVIEW.
+
+## Re-review (2026-11-26, orchestrator)
+Checked de3044e and library bb3ab6c:
+- remote-peers.json is emptied on link close and at startup, carries `pushedAt`, is re-pushed every 60 s, and agent-bridge ignores it after 2 min;
+- failed relays are logged, written to events.jsonl and answered with a `not delivered` reply;
+- the dup button uses a short key and is re-sent;
+- bodies over 64 KB are refused at the origin.
+76/76 tests pass. **APPROVED -> IN_TESTING.**
