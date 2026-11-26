@@ -86,12 +86,19 @@ describe.skipIf(!have)('edit-warning hook against the real agent-bridge server (
     await p.init();
     return { root, dir, p };
   }
+  /** First attempt: denied with the reason (Claude learns before the edit). Never "allow". */
   const expectWarn = (out: string, file: string, owner: string, task: string) => {
     const j = JSON.parse(out);
     expect(Object.keys(j)).toEqual(['hookSpecificOutput']);
-    expect(Object.keys(j.hookSpecificOutput).sort()).toEqual(['additionalContext', 'hookEventName']); // never permissionDecision
     expect(j.hookSpecificOutput.hookEventName).toBe('PreToolUse');
-    expect(j.hookSpecificOutput.additionalContext).toMatch(new RegExp(`^⚠ ${file.replace(/[.]/g, '\\.')} is claimed by ${owner} \\(${task}\\) until \\d{4}-\\d\\d-\\d\\dT[\\d:.]+Z\\. Coordinate with send_message before editing\\.$`));
+    expect(j.hookSpecificOutput.permissionDecision).toBe('deny');
+    expect(j.hookSpecificOutput.permissionDecisionReason).toMatch(new RegExp(`^⚠ ${file.replace(/[.]/g, '\\.')} is claimed by ${owner} \\(${task}\\) until \\d{4}-\\d\\d-\\d\\dT[\\d:.]+Z\\. Not edited yet\\.`));
+  };
+  /** A retry of the same file within 10 minutes passes, with a reminder only. */
+  const expectRetryPasses = (out: string) => {
+    const j = JSON.parse(out);
+    expect(Object.keys(j.hookSpecificOutput).sort()).toEqual(['additionalContext', 'hookEventName']);
+    expect(j.hookSpecificOutput.additionalContext).toContain('edited anyway');
   };
 
   it('warns another session about an absolute path claimed through the real server', async () => {
@@ -101,6 +108,7 @@ describe.skipIf(!have)('edit-warning hook against the real agent-bridge server (
       const r = runGuard('bb22', dir, root, pre(path.join(root, 'src', 'a.ts')));
       expect(r.code).toBe(0);
       expectWarn(r.out, 'src/a.ts', 'claude-aa11', 'TASK-9');
+      expectRetryPasses(runGuard('bb22', dir, root, pre(path.join(root, 'src', 'a.ts'))).out);
       // a file inside a claimed directory, and a notebook
       await p.call('claim_files', { paths: ['src/sub'], task: 'TASK-9' });
       expectWarn(runGuard('bb22', dir, root, pre(path.join(root, 'src', 'sub', 'deep', 'n.ipynb'), 'notebook_path')).out, 'src/sub/deep/n.ipynb', 'claude-aa11', 'TASK-9');
@@ -180,7 +188,7 @@ describe('edit-warning hook registration (no server needed)', () => {
     expect(h[0].matcher).toBe('Edit|Write|MultiEdit|NotebookEdit');
     expect(h[0].hooks[0].args).toEqual([guardScriptFile()]);
     const script = fs.readFileSync(guardScriptFile(), 'utf8');
-    expect(script).not.toContain('permissionDecision');
+    expect(script).not.toMatch(/permissionDecision:\s*'(allow|ask)'/); // deny once at most, never auto-allow
     expect(script).not.toMatch(/exit\(2\)|exitCode\s*=\s*2/);
   });
 });

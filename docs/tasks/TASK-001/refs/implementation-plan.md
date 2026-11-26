@@ -5,6 +5,7 @@
 **Status:** confirmed 2026-11-26
 
 **Decisions (user, 2026-11-26):**
+0. Revised in phase 2 testing: a PreToolUse warning only reaches Claude after the edit, so the FIRST attempt on another session's file is denied with the reason, and a retry within 10 minutes goes through. It warns first and never locks.
 1. Editing a path claimed by another session only **warns**; there is no block mode by default.
 2. opencode messages to `claude` go to the project's oldest live cchub session.
 3. Phase 1 first, through `/dev-task` → `/review-code` → PR. Phases 2 and 3 are separate PRs.

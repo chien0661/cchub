@@ -2,7 +2,7 @@
 id: TASK-001
 type: feature
 title: Sessions in the hub talk to each other and split work
-status: IN_TESTING
+status: IN_PROGRESS
 priority: High
 assigned: Unassigned
 created: 2026-11-26
@@ -76,7 +76,7 @@ The library already has **agent-bridge**: an MCP server (`~/.cchub/library/mcp-s
 
 ## Notes
 
-- 2026-11-26: Phase 1 tested and merged (see deliveries/test-reports/test-report.md). Phases 2 (claims, edit warning, /board) and 3 (duplicates, fleet relay) remain.
+- 2026-11-26: Phase 1 tested and merged (see deliveries/test-reports/test-report.md). Phase 2 (claims, resource: keys, edit guard deny-once, /board) tested and merged. Phase 3 (duplicates, fleet relay) remains.
 - 2026-11-26: Phase 2 implemented (claims, edit warning hook, /board, release on death); IN_REVIEW. Needs agent-bridge 1.1.0 from the library branch task-001-phase2.
 
 Phase 1 (talk) implemented on this branch; phases 2 (split work) and 3 (duplicates, fleet) remain, as separate PRs.
