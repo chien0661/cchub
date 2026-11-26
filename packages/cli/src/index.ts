@@ -282,8 +282,9 @@ ss.command('new <project>').description('Start Claude in a new tmux window for t
   .option('--model <model>', 'Claude model')
   .action(act(async (project: string, o: any) => {
     const claudeArgs = [...(o.mode ? ['--permission-mode', o.mode] : []), ...(o.model ? ['--model', o.model] : [])];
-    const s = await d.api<hub.Session>('POST', '/api/sessions', { project, worktree: o.worktree, title: o.title, claudeArgs });
+    const s = await d.api<hub.Session & { warning?: string }>('POST', '/api/sessions', { project, worktree: o.worktree, title: o.title, claudeArgs });
     printSession(s);
+    if (s.warning) console.log(c.warn(s.warning));
     if (o.message) {
       for (let i = 0; i < 60; i++) {
         const cur = await d.api<hub.Session>('GET', `/api/sessions/${s.id}`);
@@ -355,15 +356,25 @@ program.command('adopt [ref]')
   .option('-l, --list', 'list Claude sessions running outside CCHub')
   .option('-k, --kill', 'stop the terminal process without asking')
   .option('-f, --force', 'take over even while Claude is in the middle of a turn')
+  .option('--stop-duplicate <pid>', 'stop an outside copy of a conversation that a CCHub session already runs (see the ⚠ duplicate lines of --list)')
   .option('-t, --title <title>')
   .option('-p, --project <name>', 'name for the session (tmux, Telegram topic) instead of the folder\'s project')
   .option('--when-idle', 'take over in the background once that Claude finishes its turn (e.g. a session adopting itself)')
   .option('--no-attach', 'do not attach this terminal afterwards')
   .action(act(async (ref: string | undefined, o: any) => {
+    if (o.stopDuplicate) {
+      const pid = Number(o.stopDuplicate);
+      if (!Number.isInteger(pid) || pid <= 0) throw new Error('--stop-duplicate needs a pid (cchub adopt -l)');
+      const r = await d.api<{ pid: number; id: string }>('POST', '/api/duplicate/stop', { pid });
+      return console.log(`stopped pid ${r.pid}, the outside copy of CCHub session ${r.id}`);
+    }
     if (o.list) {
       const list = await d.api<hub.ExternalSession[]>('GET', '/api/external');
       if (!list.length) return console.log('no Claude sessions outside CCHub');
-      for (const e of list) console.log(`${String(e.pid).padEnd(8)} ${(e.status ?? '?').padEnd(8)} ${(e.kind ?? '').padEnd(11)} ${e.sessionId.slice(0, 8)}  ${e.cwd}${e.args.length ? c.dim('  ' + e.args.join(' ')) : ''}`);
+      for (const e of list) {
+        console.log(`${String(e.pid).padEnd(8)} ${(e.status ?? '?').padEnd(8)} ${(e.kind ?? '').padEnd(11)} ${e.sessionId.slice(0, 8)}  ${e.cwd}${e.args.length ? c.dim('  ' + e.args.join(' ')) : ''}${e.duplicateOf ? c.warn(`  ⚠ duplicate of ${e.duplicateOf}`) : ''}`);
+        if (e.duplicateOf) console.log(c.dim(`         two copies write the same history: cchub adopt --stop-duplicate ${e.pid}`));
+      }
       return;
     }
     const body = { ref, cwd: process.cwd(), kill: !!o.kill, force: !!o.force, title: o.title, project: o.project, whenIdle: !!o.whenIdle };
@@ -421,8 +432,9 @@ program.command('claude [args...]').alias('cc')
   .option('-t, --title <title>')
   .option('--no-attach', 'start in the background')
   .action(act(async (args: string[], o: any) => {
-    const s = await d.api<hub.Session>('POST', '/api/sessions', { cwd: process.cwd(), title: o.title, claudeArgs: args ?? [] });
+    const s = await d.api<hub.Session & { warning?: string }>('POST', '/api/sessions', { cwd: process.cwd(), title: o.title, claudeArgs: args ?? [] });
     printSession(s);
+    if (s.warning) console.log(c.warn(s.warning));
     if (o.attach) d.tmuxAttach(s);
   }));
 

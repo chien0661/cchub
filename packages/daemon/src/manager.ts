@@ -1,9 +1,11 @@
 import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import path from 'node:path';
 import {
-  Tmux, bridgeName, releaseClaims, sessionRoot, launchSession, loadSessions, saveSessions, removeWorktree, findProject, externalSessions, stopProcess, projectForDir, isDir, conversationCwd,
+  Tmux, bridgeName, releaseClaims, sessionRoot, launchSession, loadSessions, saveSessions, removeWorktree, findProject, externalSessions, duplicateProcesses, gitCheckout, stopProcess, projectForDir, isDir, conversationCwd, ttyOf, appendMailbox, recentMailboxIds, writeRemotePeers, type BridgeMessage, type RemotePeer,
   type HubConfig, type Session, type NewSessionOptions, type ExternalSession,
 } from '@cchub/core';
-import { BridgeWatcher, type BoardInfo, type ClaimEvent, type PeerInfo, type PeerMessage } from './bridge.js';
+import { BridgeWatcher, type BoardInfo, type BridgeOptions, type ClaimEvent, type PeerInfo, type PeerMessage, type RelayEvent } from './bridge.js';
 import { prepareFiles, type DeliveryResult, type OutMessage } from './outbox.js';
 
 export interface PermissionRequest {
@@ -53,7 +55,22 @@ export interface ManagerEvents {
   'peer-message': [PeerMessage];
   /** Claims were taken or released (agent-bridge locks.json). */
   'claim-event': [ClaimEvent];
+  /** A mailbox line for a peer on another machine: the hub forwards it. */
+  relay: [RelayEvent];
+  /** A second process runs the conversation of CCHub session `id` (once per session and pid). */
+  duplicate: [DuplicateEvent];
 }
+
+export interface DuplicateEvent { id: string; project: string; pid: number; cwd: string; tty?: string }
+
+/** A new session, plus a warning when another live session works on the same repo and branch without a worktree. */
+export type CreatedSession = Session & { warning?: string };
+
+/** What a mailbox line from another machine must look like before we write it into a local mailbox. */
+const SAFE_NAME = /^([a-z0-9_-]{1,64}|\*)$/i;
+export const MAX_RELAY_BODY = 64 * 1024;
+const clip = (v: unknown, n = 200) => (typeof v === 'string' ? v.slice(0, n) : undefined);
+const MAX_SEEN = 2000;
 
 export class SessionManager extends EventEmitter<ManagerEvents> {
   readonly tmux: Tmux;
@@ -62,16 +79,30 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
   deliverHandler?: DeliverHandler;
   /** Mailbox watcher for agent-bridge mail between sessions; runs after startBridge(). */
   readonly bridge: BridgeWatcher;
+  /** Duplicate-conversation scan period (reconcile runs every 5 s). */
+  dupEveryMs = 30_000;
+  private lastDupScan = Date.now(); // the constructor's reconcile must not scan before anyone listens
+  private dupSeen = new Set<string>();
+  /** Sessions of the same projects on other machines (pushed by the hub), by project. */
+  private remotePeers: (RemotePeer & { project: string })[] = [];
+  /** Relayed message ids already written per mailbox root (bounded; seeded from the mailbox tail). */
+  private relaySeen = new Map<string, Set<string>>();
+  private remotePushedAt = new Date().toISOString();
+  private gitCache = new Map<string, { at: number; v: ReturnType<typeof gitCheckout> }>();
 
-  constructor(readonly cfg: HubConfig) {
+  constructor(readonly cfg: HubConfig, bridgeOpts: Partial<BridgeOptions> = {}) {
     super();
     this.tmux = new Tmux(cfg.tmuxSocket);
     for (const s of loadSessions()) this.sessions.set(s.id, s);
-    this.bridge = new BridgeWatcher({ list: () => this.list(), send: (s, text) => this.tmux.sendText(s.target, text) });
+    this.bridge = new BridgeWatcher({ list: () => this.list(), send: (s, text) => this.tmux.sendText(s.target, text) }, bridgeOpts);
     this.bridge.on('peer-message', (m) => this.emit('peer-message', m));
     this.bridge.on('claim-event', (e) => this.emit('claim-event', e));
+    this.bridge.on('relay', (e) => { // an oversized body is refused here, before it travels node -> hub -> node
+      if (e.msg.body.length > MAX_RELAY_BODY) this.relayFailed(e.project, e.msg, `message too long to relay (${Math.round(e.msg.body.length / 1024)} KB, max ${MAX_RELAY_BODY / 1024} KB)`);
+      else this.emit('relay', e);
+    });
     // watchers follow the live sessions: started with the first, stopped after the last
-    this.on('session', () => this.bridge.sync());
+    this.on('session', () => { this.bridge.sync(); this.writeRemotePeerFiles(); });
     this.on('removed', () => this.bridge.sync());
     this.reconcile();
   }
@@ -88,6 +119,63 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
   /** A session that ended, was killed or was lost keeps no claims: peers would be blocked by a ghost until its TTL. */
   private releaseClaims(s: Session): void {
     try { const n = releaseClaims(sessionRoot(s), bridgeName(s.id)); if (n) console.log(new Date().toISOString(), `released ${n} claim(s) of ${s.id}`); } catch { /* the claims lapse with the dead owner */ }
+  }
+
+  /** Roots (project checkouts whose mailbox live sessions share) of live sessions of `project`. */
+  private rootsOf(project: string): string[] {
+    return [...new Set(this.list().filter((s) => s.status !== 'exited' && s.project === project).map((s) => sessionRoot(s)))];
+  }
+
+  /**
+   * A mailbox line from another machine (sent by the hub): append it to the local mailbox of `project` with
+   * origin set, so the local watcher nudges the recipient. Each id is written once per mailbox. Returns how many mailboxes got it.
+   */
+  relayIn(project: string, msg: BridgeMessage, origin: string): number {
+    const m = msg as BridgeMessage;
+    if (!m || typeof m.id !== 'string' || !/^[\w.-]{1,64}$/.test(m.id) || typeof m.body !== 'string' || m.body.length > MAX_RELAY_BODY) throw new HttpError(400, 'bad relayed message');
+    if (!SAFE_NAME.test(String(m.from)) || !SAFE_NAME.test(String(m.to))) throw new HttpError(400, 'bad relayed peer name');
+    let n = 0;
+    for (const root of this.rootsOf(project)) {
+      let seen = this.relaySeen.get(root);
+      if (!seen) { seen = new Set(recentMailboxIds(root)); this.relaySeen.set(root, seen); }
+      if (seen.has(m.id)) continue;
+      seen.add(m.id);
+      if (seen.size > MAX_SEEN) seen.delete(seen.values().next().value!);
+      const { id, ts, from, to, type, task, thread, files, reply_to, body } = m;
+      appendMailbox(root, { id, ts: clip(ts, 40) ?? new Date().toISOString(), from, to, type: clip(type, 40), task: clip(task), thread: clip(thread), files: Array.isArray(files) ? files.map((f) => String(f).slice(0, 300)).slice(0, 50) : undefined, reply_to: clip(reply_to, 64), body, origin });
+      n++;
+    }
+    return n;
+  }
+
+  /**
+   * A relayed message could not be delivered (`reason`, e.g. "machine win is offline"). The sender learns about it from a
+   * `failed` event in the project's events.jsonl (agent-bridge's events contract, read by bridge-notify) and a system
+   * reply in its mailbox, which the watcher nudges like any message.
+   */
+  relayFailed(project: string, msg: BridgeMessage, reason: string): void {
+    console.log(new Date().toISOString(), `relay ${msg?.id} (${msg?.from} -> ${msg?.to}) not delivered: ${reason}`);
+    for (const root of this.rootsOf(project)) {
+      try {
+        fs.appendFileSync(path.join(root, '.agent-bridge', 'events.jsonl'), JSON.stringify({ ts: new Date().toISOString(), task: clip(msg.task) ?? '', agent: 'cchub', phase: 'peer-chat', event: 'failed', reason: `not delivered: ${reason}`.slice(0, 500), artifact: '', session: '' }) + '\n');
+        if (SAFE_NAME.test(String(msg.from))) appendMailbox(root, { id: Math.random().toString(16).slice(2, 10), ts: new Date().toISOString(), from: 'cchub', to: String(msg.from), type: 'error', body: `not delivered: ${reason} (message ${msg.id} to ${msg.to})`, reply_to: msg.id } as BridgeMessage);
+      } catch { /* read-only repo: the log line above is all we can do */ }
+    }
+  }
+
+  /** Sessions of the same projects on other machines (from the hub): written to remote-peers.json for agent-bridge's list_peers. */
+  setRemotePeers(peers: (RemotePeer & { project: string })[]): void {
+    this.remotePushedAt = new Date().toISOString();
+    this.remotePeers = peers.filter((p) => p && typeof p.project === 'string' && SAFE_NAME.test(String(p.name)));
+    this.writeRemotePeerFiles();
+  }
+
+  private writeRemotePeerFiles(): void {
+    const roots = new Map<string, string>();
+    for (const s of this.list()) if (s.status !== 'exited') roots.set(sessionRoot(s), s.project);
+    for (const [root, project] of roots) {
+      try { writeRemotePeers(root, this.remotePeers.filter((p) => p.project === project).map(({ project: _p, ...p }) => p), this.remotePushedAt); } catch { /* read-only repo: list_peers just lacks them */ }
+    }
   }
 
   /** Stop nudging a session about new peer messages for `minutes` (0 = unmute). */
@@ -114,17 +202,39 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
     return s;
   }
 
-  create(project: string | undefined, opts: NewSessionOptions = {}): Session {
+  create(project: string | undefined, opts: NewSessionOptions = {}): CreatedSession {
     if (opts.cwd && !isDir(opts.cwd)) throw new HttpError(400, `not a folder: ${opts.cwd}`);
     if (!project) {
       if (!opts.cwd) throw new HttpError(400, 'project or cwd is required');
       project = projectForDir(opts.cwd).name;
     } else if (!findProject(project) && !opts.cwd) throw new HttpError(404, `unknown project ${project}`);
+    const warning = opts.worktree ? undefined : this.sameCheckoutWarning(opts.cwd ?? findProject(project)?.path);
     const s = launchSession(this.cfg, this.tmux, project, opts);
     this.sessions.set(s.id, s);
     this.persist();
     this.emit('session', s);
-    return s;
+    return warning ? { ...s, warning } : s; // the warning is not part of the stored session
+  }
+
+  /** gitCheckout cached for a few seconds: create() asks about every live session. */
+  private checkout(dir: string) {
+    const hit = this.gitCache.get(dir);
+    if (hit && Date.now() - hit.at < 3000) return hit.v;
+    const v = gitCheckout(dir);
+    this.gitCache.set(dir, { at: Date.now(), v });
+    return v;
+  }
+
+  /** Warn (never block) when a live session without a worktree already works on this git toplevel and branch. */
+  private sameCheckoutWarning(cwd: string | undefined): string | undefined {
+    const here = cwd && this.checkout(cwd);
+    if (!here) return undefined;
+    for (const o of this.list()) {
+      if (o.status === 'exited' || o.worktree) continue;
+      const g = this.checkout(o.cwd);
+      if (g && g.top === here.top && g.branch === here.branch) return `⚠ ${o.id} already works on ${path.basename(here.top)}@${here.branch} here; use a worktree (wt) so you don't edit the same files`;
+    }
+    return undefined;
   }
 
   async send(id: string, text: string): Promise<Session> {
@@ -136,7 +246,40 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
 
   /** Claude sessions running outside CCHub on this machine (normal terminals). */
   externals(): ExternalSession[] {
-    return externalSessions(new Set(this.list().map((s) => s.claudeSessionId).filter((x): x is string => !!x)));
+    const live = this.liveOwners();
+    const dups = new Map(this.duplicates().map((d) => [d.pid, d]));
+    return externalSessions().filter((e) => !live.has(e.sessionId) || dups.has(e.pid)).map((e) => dups.get(e.pid) ?? e);
+  }
+
+  /** Claude conversation id -> id of the live CCHub session that runs it. */
+  private liveOwners(): Map<string, string> {
+    return new Map(this.list().filter((s) => s.status !== 'exited' && s.claudeSessionId).map((s) => [s.claudeSessionId!, s.id]));
+  }
+
+  /** Outside processes running a conversation that a live CCHub session also runs (never that session's own process). */
+  duplicates() { return duplicateProcesses(this.liveOwners()).map((d) => ({ ...d, tty: ttyOf(d.pid) })); }
+
+  /** Report each (session, pid) duplicate once; forget ones that went away so a reopen is reported again. */
+  scanDuplicates(): void {
+    const found = this.duplicates();
+    const keys = new Set(found.map((d) => `${d.duplicateOf}:${d.pid}`));
+    for (const k of this.dupSeen) if (!keys.has(k)) this.dupSeen.delete(k);
+    for (const d of found) {
+      const k = `${d.duplicateOf}:${d.pid}`;
+      if (this.dupSeen.has(k)) continue;
+      this.dupSeen.add(k);
+      const s = this.sessions.get(d.duplicateOf);
+      if (s) this.emit('duplicate', { id: s.id, project: s.project, pid: d.pid, cwd: d.cwd, tty: d.tty });
+    }
+  }
+
+  /** Stop an outside copy of a CCHub session's conversation. Refuses any pid that is not currently such a duplicate (of session `id`, when given). */
+  async stopDuplicate(pid: number, id?: string): Promise<{ pid: number; id: string }> {
+    const d = this.duplicates().find((x) => x.pid === pid && (!id || x.duplicateOf === this.get(id).id));
+    if (!d) throw new HttpError(409, `pid ${pid} is not an outside copy of a CCHub session's conversation (any more); nothing stopped`);
+    await stopProcess(pid);
+    this.dupSeen.delete(`${d.duplicateOf}:${pid}`);
+    return { pid, id: d.duplicateOf };
   }
 
   /**
@@ -154,7 +297,9 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
     let resume: string | undefined;
     let cwd = opts.cwd;
     if (ref) {
-      target = ext.find((e) => String(e.pid) === ref || e.sessionId === ref || e.sessionId.startsWith(ref));
+      target = ext.find((e) => !e.duplicateOf && (String(e.pid) === ref || e.sessionId === ref || e.sessionId.startsWith(ref)));
+      const dup = !target && ext.find((e) => e.duplicateOf && (String(e.pid) === ref || e.sessionId === ref || e.sessionId.startsWith(ref)));
+      if (dup) throw new HttpError(409, `${dup.sessionId.slice(0, 8)} (pid ${dup.pid}) is a second copy of CCHub session ${dup.duplicateOf}; stop it with: cchub adopt --stop-duplicate ${dup.pid}`);
       if (!target) {
         if (/^\d+$/.test(ref)) throw new HttpError(404, `no running Claude session ${ref} outside CCHub (cchub adopt -l)`);
         // a conversation that is no longer running: resume it in the folder it was started in
@@ -166,7 +311,7 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
       }
     } else {
       if (!cwd) throw new HttpError(400, 'give a pid / session id, or a folder');
-      const here = ext.filter((e) => e.cwd === cwd);
+      const here = ext.filter((e) => e.cwd === cwd && !e.duplicateOf);
       if (here.length > 1) throw new HttpError(409, `${here.length} Claude sessions run in ${cwd}: pick one by pid (${here.map((e) => e.pid).join(', ')})`);
       target = here[0];
     }
@@ -206,7 +351,7 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
     log('waiting until idle');
     try {
       while (Date.now() < end) {
-        const cur = this.externals().find((e) => e.pid === t.pid);
+        const cur = this.externals().find((e) => e.pid === t.pid && !e.duplicateOf);
         if (!cur) { await this.adopt(t.sessionId, { ...rest, cwd: t.cwd }); log('process ended; conversation resumed'); return; }
         if (cur.status === 'idle') {
           idleSince ||= Date.now();
@@ -285,6 +430,10 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
 
   /** Mark sessions whose tmux window vanished or whose process exited; detect startup dialogs. */
   reconcile(): void {
+    if (Date.now() - this.lastDupScan >= this.dupEveryMs) {
+      this.lastDupScan = Date.now();
+      try { this.scanDuplicates(); } catch (e: any) { console.log(new Date().toISOString(), 'duplicate scan:', e.message); }
+    }
     const wins = this.tmux.windows();
     for (const s of this.sessions.values()) {
       const w = wins.get(s.target.replace(/^=/, ''));

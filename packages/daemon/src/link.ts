@@ -30,6 +30,7 @@ export interface LinkHandle {
 
 export function startLink(opts: LinkOptions, mgr: SessionManager, log: Log): LinkHandle {
   const local = new LocalNode(opts.machine, mgr);
+  mgr.setRemotePeers([]); // a list left by an earlier run is stale until the hub confirms it
   let peer: Peer | undefined;
   let stopped = false;
   let delay = 1000;
@@ -69,7 +70,7 @@ export function startLink(opts: LinkOptions, mgr: SessionManager, log: Log): Lin
     });
     ws.on('close', () => {
       clearTimeout(watchdog);
-      if (peer?.ws === ws) { peer = undefined; log('link: disconnected from hub, retrying'); }
+      if (peer?.ws === ws) { peer = undefined; mgr.setRemotePeers([]); log('link: disconnected from hub, retrying'); } // no hub: remote peers are unreachable, so list_peers must not show them
       if (!stopped) { retry = setTimeout(connect, delay); delay = Math.min(delay * 2, 30_000); }
     });
   };
@@ -81,6 +82,11 @@ export function startLink(opts: LinkOptions, mgr: SessionManager, log: Log): Lin
   mgr.on('notification', fwd('notification'));
   mgr.on('peer-message', fwd('peer-message'));
   mgr.on('claim-event', fwd('claim-event'));
+  mgr.on('duplicate', fwd('duplicate'));
+  mgr.on('relay', (e) => { // without the hub the message cannot travel: tell the sender instead of dropping it
+    if (peer && !peer.closed) peer.notify('relay', e);
+    else mgr.relayFailed(e.project, e.msg, 'the link to the hub is down');
+  });
   mgr.permissionHandler = (s: Session, tool: string, input: any) => {
     if (!peer) return Promise.resolve(undefined);
     return peer.call<PermissionDecision | null>('permission', [s.id, tool, input], (opts.permissionTimeout + 5) * 1000)

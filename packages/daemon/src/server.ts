@@ -64,6 +64,10 @@ export function createServer(cfg: HubConfig, mgr: SessionManager, extra: Route[]
     route('GET', '/api/board', (_r, _b, _p, u) => mgr.board(u.searchParams.get('project') || undefined)),
     route('POST', '/api/sessions/:id/mute', (_r, b, p) => mgr.mute(p.id, Number(b.minutes ?? 30))),
     route('GET', '/api/external', () => mgr.externals()),
+    route('POST', '/api/duplicate/stop', (_r, b) => {
+      if (!Number.isInteger(b.pid)) throw new HttpError(400, 'pid is required');
+      return mgr.stopDuplicate(b.pid, b.id ? String(b.id) : undefined);
+    }),
     route('POST', '/api/adopt', (_r, b) => mgr.adopt(b.ref ? String(b.ref) : undefined, { kill: !!b.kill, force: !!b.force, cwd: b.cwd, title: b.title, project: b.project, whenIdle: !!b.whenIdle })),
     route('GET', '/api/sessions/:id', (_r, _b, p) => mgr.get(p.id)),
     route('GET', '/api/sessions/:id/screen', (_r, _b, p, u) => ({ text: mgr.screen(p.id, Number(u.searchParams.get('lines') ?? 60)) })),
