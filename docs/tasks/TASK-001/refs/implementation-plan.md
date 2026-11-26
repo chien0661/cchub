@@ -2,7 +2,12 @@
 
 **Task:** Sessions in the hub talk to each other and split work
 **Date:** 2026-11-26
-**Status:** draft, waiting for the user's confirmation
+**Status:** confirmed 2026-11-26
+
+**Decisions (user, 2026-11-26):**
+1. Editing a path claimed by another session only **warns**; there is no block mode by default.
+2. opencode messages to `claude` go to the project's oldest live cchub session.
+3. Phase 1 first, through `/dev-task` → `/review-code` → PR. Phases 2 and 3 are separate PRs.
 **Based on:** GitHub issue #15, `~/.cchub/library/mcp-servers/agent-bridge-server/index.js`, `plugins/cw-core/hooks/bridge-notify.js`, `scripts/bridge-listen.sh`, the cchub daemon (manager, telegram, nodes)
 
 ---

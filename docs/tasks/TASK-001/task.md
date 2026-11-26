@@ -2,12 +2,12 @@
 id: TASK-001
 type: feature
 title: Sessions in the hub talk to each other and split work
-status: TODO
+status: IN_PROGRESS
 priority: High
 assigned: Unassigned
 created: 2026-11-26
 updated: 2026-11-26
-branch: ""
+branch: "feature/TASK-001-session-collab"
 jira_key: ""
 tags: [sessions, telegram, agent-bridge]
 affected-repos: []
