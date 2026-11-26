@@ -567,6 +567,20 @@ describe('agent-bridge between sessions', () => {
     } finally { w.stop(); }
   });
 
+  it('skips the nudge when the recipient already read the mail (wait_for_message)', async () => {
+    const { w, sent, post, file, root } = await setup({ batchMs: 150 });
+    try {
+      post('claude-aa11', 'claude-bb22', 'answer');
+      const lines = fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).length;
+      fs.writeFileSync(path.join(root, '.agent-bridge', 'cursor-claude-bb22.json'), JSON.stringify({ offset: lines }));
+      await wait(400);
+      expect(sent).toEqual([]);
+      post('claude-aa11', 'claude-bb22', 'unread one');
+      await until(() => sent.length === 1);
+      expect(sent[0][0]).toBe('bb22');
+    } finally { w.stop(); }
+  });
+
   it('batches messages for one recipient into a single nudge', async () => {
     const { w, sent, post } = await setup({ batchMs: 150 });
     try {

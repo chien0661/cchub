@@ -63,6 +63,20 @@ export function readMailbox(file: string, offset: number): { msgs: BridgeMessage
   return { msgs, offset: offset + end };
 }
 
+/**
+ * Messages `name` has not read yet, counted exactly like agent-bridge's read_inbox (cursor = number
+ * of parsed lines already read). Lets the daemon skip a nudge for mail Claude already took with
+ * wait_for_message or read_inbox.
+ */
+export function unreadCount(root: string, name: string): number {
+  let lines: string[];
+  try { lines = fs.readFileSync(mailboxFile(root), 'utf8').split('\n').filter(Boolean); } catch { return 0; }
+  const all = lines.map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean) as BridgeMessage[];
+  let off = 0;
+  try { off = JSON.parse(fs.readFileSync(path.join(bridgeDir(root), `cursor-${name}.json`), 'utf8')).offset || 0; } catch { /* never read */ }
+  return all.slice(off).filter((m) => m.to === name || (isBroadcast(m.to) && m.from !== name)).length;
+}
+
 export const mailboxSize = (file: string): number => { try { return fs.statSync(file).size; } catch { return 0; } };
 
 export interface BridgePeer { name: string; role?: string; label?: string; pid?: number; alive: boolean; lastSeen?: string }

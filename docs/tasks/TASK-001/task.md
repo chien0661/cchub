@@ -76,6 +76,8 @@ The library already has **agent-bridge**: an MCP server (`~/.cchub/library/mcp-s
 
 ## Notes
 
+- 2026-11-26: Phase 1 tested and merged (see deliveries/test-reports/test-report.md). Phases 2 (claims, edit warning, /board) and 3 (duplicates, fleet relay) remain.
+
 Phase 1 (talk) implemented on this branch; phases 2 (split work) and 3 (duplicates, fleet) remain, as separate PRs.
 - Loop guard: the per-thread turn limit is agent-bridge's own `BRIDGE_MAX_TURNS` (default 6); cchub adds the per-pair rate limit and `/mute`.
 - Acceptance criteria are not ticked: they need a live check with two real sessions (plan step 14).

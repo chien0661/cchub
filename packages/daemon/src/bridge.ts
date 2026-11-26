@@ -6,7 +6,7 @@
  */
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
-import { bridgeName, isBroadcast, mailboxFile, mailboxSize, readMailbox, readPeers, sessionIdOfPeer, sessionRoot, type BridgeMessage, type Session } from '@cchub/core';
+import { bridgeName, isBroadcast, mailboxFile, mailboxSize, readMailbox, readPeers, sessionIdOfPeer, sessionRoot, unreadCount, type BridgeMessage, type Session } from '@cchub/core';
 
 /** A message between sessions, for Telegram: ids are CCHub session ids on this machine. */
 export interface PeerMessage { from: string; to: string; body: string; project: string; fromId?: string; toIds: string[]; /** Set for a loop-guard notice: shown as is, in the topics of `fromId` and `toIds`. */ notice?: string }
@@ -189,7 +189,10 @@ export class BridgeWatcher extends EventEmitter<{ 'peer-message': [PeerMessage] 
       this.pairSent.set(pair, [...pairStamps, now]);
       ok.push(...msgs.filter((m) => m.from === from));
     }
-    if (!ok.length) return;
+    // mail Claude already took (wait_for_message / read_inbox) needs no nudge: it would cost a turn for nothing
+    const direct = ok.filter((m) => m.to !== 'claude');
+    if (direct.length && unreadCount(sessionRoot(s), bridgeName(id)) === 0) ok.splice(0, ok.length, ...ok.filter((m) => m.to === 'claude'));
+    if (!ok.length) { this.log(`no nudge for ${id}: already read`); return; }
     this.deps.send(s, nudgeText(ok)).catch((e) => this.log(`nudge to ${id} failed: ${e.message}`));
   }
 
