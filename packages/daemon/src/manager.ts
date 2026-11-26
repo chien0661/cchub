@@ -199,6 +199,7 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
     Object.assign(s, patch, { updatedAt: new Date().toISOString() });
     this.persist();
     this.emit('session', s);
+    if (this.early.has(s.id)) this.flushEarly(s);
     return s;
   }
 
@@ -237,11 +238,30 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
     return undefined;
   }
 
-  async send(id: string, text: string): Promise<Session> {
+  /** Prompts that arrived while Claude was still starting (typing then would be lost or answer the trust dialog). */
+  private early = new Map<string, string[]>();
+
+  async send(id: string, text: string): Promise<Session & { queued?: boolean }> {
     const s = this.get(id);
     if (s.status === 'exited') throw new HttpError(409, `session ${s.id} has exited (resume it first)`);
+    if (s.status === 'starting') {
+      this.early.set(s.id, [...(this.early.get(s.id) ?? []), text]);
+      return { ...s, queued: true };
+    }
     await this.tmux.sendText(s.target, text);
     return this.update(s, { lastPrompt: text });
+  }
+
+  /** Claude is ready: type what was sent during startup, in order. */
+  private flushEarly(s: Session): void {
+    const list = this.early.get(s.id);
+    if (!list?.length || (s.status !== 'idle' && s.status !== 'working')) return; // never into the trust or another dialog
+    this.early.delete(s.id);
+    void (async () => {
+      for (const t of list) {
+        try { await this.tmux.sendText(s.target, t); this.update(s, { lastPrompt: t }); } catch (e: any) { console.log(new Date().toISOString(), `queued prompt for ${s.id}:`, e.message); }
+      }
+    })();
   }
 
   /** Claude sessions running outside CCHub on this machine (normal terminals). */
@@ -513,6 +533,12 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
 }
 
 /** Notifications that mean Claude is blocked on the user (known types, or new ones that say so). */
+/** A Claude Code dialog (select list, permission prompt, setup screen) at the bottom of the terminal. */
+export function dialogOnScreen(screen: string): boolean {
+  const tail = screen.split('\n').slice(-15).join('\n');
+  return /Enter to (select|confirm)|Esc to cancel|Do you want to (proceed|make this edit|create)|❯ \d+\. /.test(tail);
+}
+
 export function needsUser(type: string | undefined, message: unknown): boolean {
   if (type === 'permission_prompt' || type === 'elicitation_dialog' || type === 'agent_needs_input') return true;
   if (type === 'idle_prompt' || type === 'auth_success') return false;

@@ -13,7 +13,7 @@ import https from 'node:https';
 import path from 'node:path';
 import { Bot, InlineKeyboard, InputFile, type CommandContext, type Context } from 'grammy';
 import { ipv4Agent, questionTimeout, loadConfig, paths, readJson, saveConfig, writeJson, type HubConfig, type Session } from '@cchub/core';
-import { describeTool, needsUser, TRUST_MSG, type PermissionDecision } from './manager.js';
+import { describeTool, dialogOnScreen, needsUser, TRUST_MSG, type PermissionDecision } from './manager.js';
 import { keyOf, splitKey, type Fleet, type FSession, type NodeApi, type ProjectInfo } from './nodes.js';
 import { chunkMarkdown, mdToTelegramHtml } from './tgformat.js';
 import { formatAlert, formatUsage, usageAlerts, type PlanUsage } from './usage.js';
@@ -85,11 +85,7 @@ export function chunk(text: string, max = MAX): string[] {
   return out;
 }
 
-/** A Claude Code dialog (select list, permission prompt) at the bottom of the terminal. */
-export function dialogOnScreen(screen: string): boolean {
-  const tail = screen.split('\n').slice(-15).join('\n');
-  return /Enter to (select|confirm)|Esc to cancel|Do you want to (proceed|make this edit|create)|❯ \d+\. /.test(tail);
-}
+export { dialogOnScreen } from './manager.js';
 
 /** Shown when typing "/" (or the Menu button) in every chat. */
 export const BOT_COMMANDS = [
@@ -1094,12 +1090,14 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
     if (q) { q.answer(ctx.message.text); await ctx.react('👀').catch(() => {}); return; }
     // A dialog open in the terminal (question handed back, permission prompt...) would take this text as
     // its answer: keystrokes pick options and Enter submits. Hold it and offer the keys instead.
-    if (s.status === 'waiting' && dialogOnScreen(await node.screen(s.id, 25).catch(() => ''))) {
+    // any status: Claude Code also opens dialogs that send no notification (e.g. auto-mode setup after a turn)
+    if (s.status !== 'starting' && dialogOnScreen(await node.screen(s.id, 25).catch(() => ''))) {
       return ctx.reply(`⚠ Claude is waiting on a dialog in the terminal${s.waitingFor ? `: ${s.waitingFor.slice(0, 200)}` : ''}.\nYour message was NOT sent (it would be typed into the dialog). Answer with the buttons, or 🖥 Screen to see it; send your message again afterwards.`, { reply_markup: dialogKeys() });
     }
     try {
-      await node.send(s.id, ctx.message.text);
+      const r: any = await node.send(s.id, ctx.message.text);
       await ctx.react('👀').catch(() => {});
+      if (r?.queued) await ctx.reply('⏳ Claude is still starting; your message is queued and goes in as soon as it is ready.');
     } catch (e: any) {
       await ctx.reply(`❌ ${e.message}`);
     }
