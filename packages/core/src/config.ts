@@ -12,6 +12,8 @@ export interface TelegramConfig {
   allowedUsers: number[];
   /** Seconds to wait for an Allow/Deny tap before falling back to the terminal prompt. */
   permissionTimeout: number;
+  /** Seconds an AskUserQuestion waits for answers on Telegram before going back to the terminal. Default 1800. */
+  questionTimeout?: number;
   /** Post in General when a plan limit crosses these percentages (empty = off). Default [80, 95]. */
   usageAlerts?: number[];
   /** Model that rewrites long replies for the phone (/friendly). Default "haiku". */
@@ -78,3 +80,7 @@ export const hashToken = (t: string) => crypto.createHash('sha256').update(t).di
 export const newMachineToken = () => crypto.randomBytes(32).toString('base64url');
 /** Machine names end up in session keys ("<machine>:<id>") and topic titles. */
 export const MACHINE_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
+
+/** AskUserQuestion wait on Telegram (seconds): never shorter than the Allow/Deny wait. */
+export const questionTimeout = (cfg: { telegram: { permissionTimeout: number; questionTimeout?: number } }) =>
+  Math.max(cfg.telegram.questionTimeout ?? 1800, cfg.telegram.permissionTimeout);

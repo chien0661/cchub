@@ -800,3 +800,19 @@ describe('launchSession with agent-bridge', () => {
     expect(fs.existsSync(bridgeMcpFile())).toBe(false);
   });
 });
+
+describe('dialogs in the terminal', () => {
+  it('recognises an open dialog so Telegram text is not typed into it', async () => {
+    const { dialogOnScreen } = await import('./telegram.js');
+    expect(dialogOnScreen('Q?\n❯ 1. Bỏ (Recommended)\n  2. Giữ\nEnter to select · Tab/Arrow keys to navigate · Esc to cancel')).toBe(true);
+    expect(dialogOnScreen('Do you want to proceed?\n❯ 1. Yes\n  2. No')).toBe(true);
+    expect(dialogOnScreen('● Done.\n────\n❯ \n────\n  ⏵⏵ auto mode on')).toBe(false);
+  });
+
+  it('gives questions a longer wait than Allow/Deny, never shorter', async () => {
+    const { questionTimeout } = await import('@cchub/core');
+    expect(questionTimeout({ telegram: { permissionTimeout: 300 } })).toBe(1800);
+    expect(questionTimeout({ telegram: { permissionTimeout: 300, questionTimeout: 600 } })).toBe(600);
+    expect(questionTimeout({ telegram: { permissionTimeout: 900, questionTimeout: 60 } })).toBe(900);
+  });
+});

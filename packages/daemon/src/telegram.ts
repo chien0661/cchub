@@ -12,7 +12,7 @@ import crypto from 'node:crypto';
 import https from 'node:https';
 import path from 'node:path';
 import { Bot, InlineKeyboard, InputFile, type CommandContext, type Context } from 'grammy';
-import { ipv4Agent, loadConfig, paths, readJson, saveConfig, writeJson, type HubConfig, type Session } from '@cchub/core';
+import { ipv4Agent, questionTimeout, loadConfig, paths, readJson, saveConfig, writeJson, type HubConfig, type Session } from '@cchub/core';
 import { describeTool, needsUser, TRUST_MSG, type PermissionDecision } from './manager.js';
 import { keyOf, splitKey, type Fleet, type FSession, type NodeApi, type ProjectInfo } from './nodes.js';
 import { chunkMarkdown, mdToTelegramHtml } from './tgformat.js';
@@ -83,6 +83,12 @@ export function chunk(text: string, max = MAX): string[] {
   }
   if (cur) out.push(cur);
   return out;
+}
+
+/** A Claude Code dialog (select list, permission prompt) at the bottom of the terminal. */
+export function dialogOnScreen(screen: string): boolean {
+  const tail = screen.split('\n').slice(-15).join('\n');
+  return /Enter to (select|confirm)|Esc to cancel|Do you want to (proceed|make this edit|create)|❯ \d+\. /.test(tail);
 }
 
 /** Shown when typing "/" (or the Menu button) in every chat. */
@@ -487,7 +493,7 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
   /** Ask each question in turn; all answered -> allow with { questions, answers }, else back to the terminal. */
   async function askQuestions(s: FSession, input: any): Promise<PermissionDecision | undefined> {
     const qs: Question[] = input.questions;
-    const deadline = Date.now() + loadConfig().telegram.permissionTimeout * 1000;
+    const deadline = Date.now() + questionTimeout(loadConfig()) * 1000; // per question set, longer than Allow/Deny: questions need thought
     const answers: Record<string, string> = {};
     for (const [i, q] of qs.entries()) {
       const a = await askQuestion(s, q, qs.length > 1 ? `(${i + 1}/${qs.length}) ` : '', deadline);
@@ -1070,6 +1076,11 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
     // a text reply while a question is open is a free-form ("Other") answer to it
     const q = [...questions.values()].find((st) => st.key === keyOf(s));
     if (q) { q.answer(ctx.message.text); await ctx.react('👀').catch(() => {}); return; }
+    // A dialog open in the terminal (question handed back, permission prompt...) would take this text as
+    // its answer: keystrokes pick options and Enter submits. Hold it and offer the keys instead.
+    if (s.status === 'waiting' && dialogOnScreen(await node.screen(s.id, 25).catch(() => ''))) {
+      return ctx.reply(`⚠ Claude is waiting on a dialog in the terminal${s.waitingFor ? `: ${s.waitingFor.slice(0, 200)}` : ''}.\nYour message was NOT sent (it would be typed into the dialog). Answer with the buttons, or 🖥 Screen to see it; send your message again afterwards.`, { reply_markup: dialogKeys() });
+    }
     try {
       await node.send(s.id, ctx.message.text);
       await ctx.react('👀').catch(() => {});
