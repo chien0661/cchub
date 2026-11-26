@@ -39,6 +39,15 @@ describe('SessionManager.hook', () => {
     expect(replies).toEqual(['done!']);
     await m.hook('SessionEnd', 'aa1', {});
     expect(m.get('aa1').status).toBe('exited');
+    expect(m.get('aa1').lostAt).toBeUndefined(); // Claude quit on its own: not "killed"
+  });
+
+  it('marks a session whose window vanished without SessionEnd as lost', () => {
+    const m = manager([]);
+    m['sessions'].set('bb2', { id: 'bb2', project: 'p', title: 't', cwd: '/tmp', target: 'p:bb2', status: 'working', createdAt: '', updatedAt: '' });
+    m.reconcile(); // no tmux window (killed, e.g. by systemd-oomd)
+    expect(m.get('bb2').status).toBe('exited');
+    expect(m.get('bb2').lostAt).toBeTruthy();
   });
 
   it('ignores hooks from sessions it does not own', async () => {

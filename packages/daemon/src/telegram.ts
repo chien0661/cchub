@@ -28,6 +28,8 @@ interface TgState {
   friendly?: boolean;
   /** Session keys whose replies are posted as written. */
   plain?: string[];
+  /** Session key -> lostAt already reported, so a kill is announced once (also across restarts). */
+  lost?: Record<string, string>;
 }
 const stateFile = () => path.join(paths.home, 'telegram.json');
 /** Topic keys are "<machine>:<id>"; older state used bare ids for this machine. */
@@ -234,9 +236,21 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
     await ensureTopic(s);
     const prev = lastStatus.get(keyOf(s));
     lastStatus.set(keyOf(s), s.status);
-    if (prev && prev !== 'exited' && s.status === 'exited') await sendToSession(s, '⚫ Session exited. /resume to continue the conversation, /kill to close.');
+    if (s.status === 'exited' && s.lostAt) await reportLost(s);
+    else if (prev && prev !== 'exited' && s.status === 'exited') await sendToSession(s, '⚫ Session exited. /resume to continue the conversation, /kill to close.');
     if (prev === 'exited' && s.status === 'starting') await sendToSession(s, '⏳ Resuming…');
   });
+  /** A session killed from outside (usually systemd-oomd when RAM ran out): say so once, offer Resume. */
+  async function reportLost(s: FSession): Promise<void> {
+    const key = keyOf(s);
+    if (!s.lostAt || state.lost?.[key] === s.lostAt || !state.topics[key]) return;
+    (state.lost ??= {})[key] = s.lostAt;
+    saveState(state);
+    const at = new Date(s.lostAt).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
+    await sendToSession(s, `💥 Session was killed at ${at} without Claude exiting — usually ${s.machine} ran out of RAM. The conversation is saved; tap Resume to continue where it stopped.`,
+      { reply_markup: new InlineKeyboard().text('▶️ Resume', `resume:${key}`) });
+  }
+
   // ---------- progress while Claude works: typing indicator + one self-updating status message ----------
   const progress = new Map<string, { startedAt: number; lastEdit: number; messageId?: number; text?: string }>();
   const PROGRESS_EVERY = 120_000;
@@ -253,6 +267,8 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
       const key = keyOf(s);
       const thread = state.topics[key];
       if (!thread) continue;
+      // also catches sessions found dead when this daemon (re)started, before any status change event
+      if (s.status === 'exited' && s.lostAt) void reportLost(s);
       if (s.status !== 'working' || !nodeOf(s).online) { progress.delete(key); continue; }
       let p = progress.get(key);
       if (!p) { p = { startedAt: Date.now(), lastEdit: Date.now() }; progress.set(key, p); }
@@ -844,6 +860,11 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
         return;
       }
       if (kind === 'trust') { const { s, n } = target(); await n.trust(s.id); await ctx.editMessageReplyMarkup(); return ctx.answerCallbackQuery({ text: 'Trusted' }); }
+      if (kind === 'resume') {
+        const { s, n } = target();
+        if (s.status !== 'exited') return ctx.answerCallbackQuery({ text: 'Already running' });
+        await n.resume(s.id); await ctx.editMessageReplyMarkup().catch(() => {}); return ctx.answerCallbackQuery({ text: 'Resuming…' });
+      }
       if (kind === 'kill') { const { s, n } = target(); await n.kill(s.id); return ctx.answerCallbackQuery({ text: 'Killed' }); }
       return ctx.answerCallbackQuery();
     } catch (e: any) {
