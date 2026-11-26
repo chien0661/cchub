@@ -6,10 +6,17 @@
  */
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
-import { bridgeName, isBroadcast, mailboxFile, mailboxSize, readMailbox, readPeers, sessionIdOfPeer, sessionRoot, unreadCount, type BridgeMessage, type Session } from '@cchub/core';
+import { bridgeName, isBroadcast, mailboxFile, mailboxSize, readClaims, readMailbox, readRawClaims, readPeers, sessionIdOfPeer, sessionRoot, unreadCount, type BridgeClaim, type BridgeMessage, type Session } from '@cchub/core';
 
 /** A message between sessions, for Telegram: ids are CCHub session ids on this machine. */
 export interface PeerMessage { from: string; to: string; body: string; project: string; fromId?: string; toIds: string[]; /** Set for a loop-guard notice: shown as is, in the topics of `fromId` and `toIds`. */ notice?: string }
+
+/** Claims were taken or released in a project: one line for the topics of `ids` (sessions on this machine). */
+export interface ClaimEvent { project: string; ids: string[]; line: string }
+
+/** An active claim for /board and `cchub board`; the owner is mapped to a session when it is one of ours. */
+export interface ClaimInfo { path: string; owner: string; ownerId?: string; ownerTitle?: string; task?: string; expires: string; project: string }
+export interface BoardInfo { peers: PeerInfo[]; claims: ClaimInfo[] }
 
 export interface PeerInfo { name: string; id?: string; project: string; title?: string; status?: Session['status']; label?: string; alive: boolean; muted?: boolean }
 
@@ -34,7 +41,8 @@ export interface BridgeOptions {
 }
 const DEFAULTS: BridgeOptions = { batchMs: 3000, pollMs: 2000, rateMax: 6, rateWindowMs: 10 * 60_000, pairMax: 20, pairWindowMs: 60 * 60_000 };
 
-interface Root { dir: string; file: string; offset: number; watcher?: fs.FSWatcher }
+interface Root { dir: string; file: string; offset: number; watcher?: fs.FSWatcher; /** Last seen claims by owner|path, to report changes. */ claims: Map<string, BridgeClaim> }
+const claimKey = (c: BridgeClaim) => `${c.owner}|${c.path}`;
 interface Queued { from: string; to: string; body: string }
 
 /**
@@ -65,7 +73,7 @@ export function nudgeText(msgs: Queued[]): string {
 /** Mirror line for Telegram. */
 export const peerLine = (m: Pick<PeerMessage, 'from' | 'to' | 'body'>) => `↔️ ${safeName(m.from)} → ${safeName(m.to)}: ${oneLine(m.body, 300)}`;
 
-export class BridgeWatcher extends EventEmitter<{ 'peer-message': [PeerMessage] }> {
+export class BridgeWatcher extends EventEmitter<{ 'peer-message': [PeerMessage]; 'claim-event': [ClaimEvent] }> {
   private roots = new Map<string, Root>();
   private queue = new Map<string, Queued[]>();
   private timers = new Map<string, NodeJS.Timeout>();
@@ -110,7 +118,7 @@ export class BridgeWatcher extends EventEmitter<{ 'peer-message': [PeerMessage] 
     for (const dir of want) {
       if (this.roots.has(dir)) continue;
       const file = mailboxFile(dir);
-      this.roots.set(dir, { dir, file, offset: mailboxSize(file) }); // tail from the end: old mail is not re-sent
+      this.roots.set(dir, { dir, file, offset: mailboxSize(file), claims: new Map(readClaims(dir).map((c) => [claimKey(c), c])) }); // tail from the end: old mail is not re-sent
       this.watch(this.roots.get(dir)!);
     }
     if (this.roots.size && !this.poller) { this.poller = setInterval(() => this.poll(), this.opts.pollMs); this.poller.unref(); }
@@ -130,7 +138,7 @@ export class BridgeWatcher extends EventEmitter<{ 'peer-message': [PeerMessage] 
   }
 
   private poll(): void {
-    for (const r of this.roots.values()) { this.watch(r); this.drain(r); }
+    for (const r of this.roots.values()) { this.watch(r); this.drain(r); this.diffClaims(r); }
     for (const id of [...this.held]) this.flush(id);
   }
 
@@ -138,6 +146,31 @@ export class BridgeWatcher extends EventEmitter<{ 'peer-message': [PeerMessage] 
     const got = readMailbox(r.file, r.offset);
     r.offset = got.offset;
     for (const m of got.msgs) this.route(r.dir, m);
+  }
+
+  /** Claims taken or released since the last poll become one line per owner (and kind) for the project's topics. */
+  private diffClaims(r: Root): void {
+    const now = new Map(readClaims(r.dir).map((c) => [claimKey(c), c]));
+    const added = [...now].filter(([k]) => !r.claims.has(k)).map(([, c]) => c);
+    const gone = [...r.claims].filter(([k]) => !now.has(k)).map(([, c]) => c);
+    r.claims = now;
+    if (!added.length && !gone.length) return;
+    const here = this.live().filter((s) => sessionRoot(s) === r.dir);
+    if (!here.length) return;
+    // still in locks.json but no longer valid: the TTL passed or the owner died (not a release)
+    const raw = new Set(readRawClaims(r.dir).map(claimKey));
+    const who = (owner: string) => oneLine(here.find((s) => bridgeName(s.id) === owner)?.title ?? safeName(owner), 60);
+    const lines: string[] = [];
+    const lapsed = gone.filter((c) => raw.has(claimKey(c)));
+    const released = gone.filter((c) => !raw.has(claimKey(c)));
+    for (const [icon, verb, list] of [['🔒', 'claimed', added], ['🔓', 'released', released], ['⌛', 'lost (expired or owner gone)', lapsed]] as const) {
+      for (const owner of new Set(list.map((c) => c.owner))) {
+        const mine = list.filter((c) => c.owner === owner);
+        const shown = mine.slice(0, 4).map((c) => oneLine(c.path, 80)).join(', ');
+        lines.push(`${icon} ${who(owner)} ${verb} ${shown}${mine.length > 4 ? ` +${mine.length - 4} more` : ''}`);
+      }
+    }
+    this.emit('claim-event', { project: here[0].project, ids: here.map((s) => s.id), line: lines.join('\n') });
   }
 
   private route(dir: string, m: BridgeMessage): void {
@@ -237,13 +270,27 @@ export class BridgeWatcher extends EventEmitter<{ 'peer-message': [PeerMessage] 
       const dir = sessionRoot(s);
       const name = bridgeName(s.id);
       const p = readPeers(dir).find((x) => x.name === name);
-      out.push({ name, id: s.id, project: s.project, title: s.title, status: s.status, label: p?.label || undefined, alive: !!p?.alive, muted: this.isMuted(s.id) });
+      out.push({ name, id: s.id, project: s.project, title: s.title, status: s.status, label: p?.label ? oneLine(p.label, 120) : undefined, alive: !!p?.alive, muted: this.isMuted(s.id) });
       if (!seen.has(dir)) {
         seen.add(dir);
-        for (const o of readPeers(dir)) if (o.alive && !live.some((l) => bridgeName(l.id) === o.name)) out.push({ name: o.name, project: s.project, label: o.label || undefined, alive: true });
+        for (const o of readPeers(dir)) if (o.alive && !live.some((l) => bridgeName(l.id) === o.name)) out.push({ name: safeName(o.name), project: s.project, label: o.label ? oneLine(o.label, 120) : undefined, alive: true });
       }
     }
     return out;
+  }
+
+  /** Peers plus the active claims of a project (or of all projects), owners mapped to session titles. */
+  board(project?: string): BoardInfo {
+    const live = this.live().filter((s) => !project || s.project === project);
+    const claims: ClaimInfo[] = [];
+    for (const dir of new Set(live.map((s) => sessionRoot(s)))) {
+      const here = live.filter((s) => sessionRoot(s) === dir);
+      for (const c of readClaims(dir)) {
+        const o = here.find((s) => bridgeName(s.id) === c.owner);
+        claims.push({ path: oneLine(c.path, 200), owner: safeName(c.owner), ownerId: o?.id, ownerTitle: o?.title ? oneLine(o.title, 80) : undefined, task: c.task ? oneLine(c.task, 120) : undefined, expires: oneLine(c.expires, 40), project: here[0].project });
+      }
+    }
+    return { peers: this.peers(project), claims };
   }
 }
 

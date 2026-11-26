@@ -17,3 +17,16 @@
 ## Notes
 - At 10:49 systemd-oomd killed the old shared tmux scope (467 processes; RAM is 7.6 GB). Sessions now run in their own scopes (PR #12), so an OOM takes only the heaviest one. Keep live tests small on this machine.
 - The Telegram mirror, `/peers`, `/mute` and `/unmute` were not exercised live; they are covered by unit tests.
+
+# Phase 2 (2026-11-26)
+
+**Automated:** 63/63 pass, including the real agent-bridge 1.1.0 server + the generated hook.
+
+**Live check (zbook, Haiku sessions):**
+| Check | Result |
+|---|---|
+| A claims `README.md` + `resource:db` through agent-bridge | ✅ in locks.json |
+| `cchub board` lists both claims with owner title and expiry | ✅ |
+| Killing A releases its claims (daemon log "released 2 claim(s)") | ✅ |
+| B edits A's file: warn-only `additionalContext` arrived only AFTER the edit | ❌ → user chose "deny the first attempt, allow a retry within 10 min" |
+| After the change, B's Edit of a claimed file is stopped with the reason and the file stays untouched | ✅ |

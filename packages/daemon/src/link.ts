@@ -80,6 +80,7 @@ export function startLink(opts: LinkOptions, mgr: SessionManager, log: Log): Lin
   mgr.on('reply', fwd('reply'));
   mgr.on('notification', fwd('notification'));
   mgr.on('peer-message', fwd('peer-message'));
+  mgr.on('claim-event', fwd('claim-event'));
   mgr.permissionHandler = (s: Session, tool: string, input: any) => {
     if (!peer) return Promise.resolve(undefined);
     return peer.call<PermissionDecision | null>('permission', [s.id, tool, input], (opts.permissionTimeout + 5) * 1000)

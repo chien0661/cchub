@@ -7,7 +7,7 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
 import { listProjects, paths, type ExternalSession, type NewSessionOptions, type Session } from '@cchub/core';
-import type { PeerInfo, PeerMessage } from './bridge.js';
+import type { BoardInfo, ClaimEvent, PeerInfo, PeerMessage } from './bridge.js';
 import type { AdoptOptions, PermissionDecision, SessionManager } from './manager.js';
 import type { Peer } from './rpc.js';
 import { runLibraryPull, type PullSummary } from './libsync.js';
@@ -52,12 +52,14 @@ export interface NodeApi {
   usage(): Promise<PlanUsage>;
   /** Sessions (and other agent-bridge peers) of a project on that machine. */
   peers(project?: string): Promise<PeerInfo[]>;
+  /** Peers and active claims of a project on that machine. */
+  board(project?: string): Promise<BoardInfo>;
   /** Stop peer-message nudges to a session for `minutes` (0 = unmute). */
   mute(id: string, minutes: number): Promise<{ id: string; until?: string }>;
 }
 
 /** Methods a hub may invoke on a node over the link. */
-export const NODE_METHODS = ['projects', 'create', 'send', 'keys', 'interrupt', 'screen', 'kill', 'resume', 'trust', 'upload', 'libraryPull', 'fetchFile', 'externals', 'adopt', 'usage', 'peers', 'mute'] as const;
+export const NODE_METHODS = ['projects', 'create', 'send', 'keys', 'interrupt', 'screen', 'kill', 'resume', 'trust', 'upload', 'libraryPull', 'fetchFile', 'externals', 'adopt', 'usage', 'peers', 'board', 'mute'] as const;
 
 export function saveUpload(sessionId: string, name: string, data: Buffer): string {
   const dir = path.join(paths.home, 'uploads', sessionId.replace(/[^\w-]/g, '_'));
@@ -95,6 +97,7 @@ export class LocalNode implements NodeApi {
   adopt(ref: string | undefined, opts: AdoptOptions = {}) { return this.mgr.adopt(ref, { ...opts, whenIdle: false }) as Promise<Session>; }
   usage() { return planUsage(); }
   async peers(project?: string) { return this.mgr.peers(project); }
+  async board(project?: string) { return this.mgr.board(project); }
   async mute(id: string, minutes: number) { return this.mgr.mute(id, minutes); }
 }
 
@@ -131,6 +134,7 @@ export class RemoteNode implements NodeApi {
   adopt(ref: string | undefined, opts: AdoptOptions = {}) { return this.call<Session>('adopt', [ref, opts], 60_000); }
   usage() { return this.call<PlanUsage>('usage', [], 30_000); }
   peers(project?: string) { return this.call<PeerInfo[]>('peers', [project]); }
+  board(project?: string) { return this.call<BoardInfo>('board', [project]); }
   mute(id: string, minutes: number) { return this.call<{ id: string; until?: string }>('mute', [id, minutes]); }
 }
 
@@ -141,6 +145,8 @@ export interface FleetEvents {
   notification: [FSession, { type?: string; message: string }];
   /** A session wrote to another through agent-bridge; ids in the message are on `machine`. */
   'peer-message': [string, PeerMessage];
+  /** Claims taken or released in a project; ids are on `machine`. */
+  'claim-event': [string, ClaimEvent];
   /** A remote machine connected or disconnected. */
   machine: [NodeApi];
 }
@@ -203,6 +209,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
     mgr.on('reply', (s, t) => this.emit('reply', tag(s), t));
     mgr.on('notification', (s, x) => this.emit('notification', tag(s), x));
     mgr.on('peer-message', (m) => this.emit('peer-message', this.localMachine, m));
+    mgr.on('claim-event', (e) => this.emit('claim-event', this.localMachine, e));
     mgr.permissionHandler = (s, tool, input) => this.permissionHandler ? this.permissionHandler(tag(s), tool, input) : Promise.resolve(undefined);
     mgr.deliverHandler = (s, msg) => this.deliver(tag(s), msg);
     return n;
