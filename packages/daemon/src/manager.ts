@@ -94,7 +94,11 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
     super();
     this.tmux = new Tmux(cfg.tmuxSocket);
     for (const s of loadSessions()) this.sessions.set(s.id, s);
-    this.bridge = new BridgeWatcher({ list: () => this.list(), send: (s, text) => this.tmux.sendText(s.target, text) }, bridgeOpts);
+    this.bridge = new BridgeWatcher({
+      list: () => this.list(),
+      send: (s, text) => this.tmux.sendText(s.target, text),
+      dialogOpen: (s) => { try { return dialogOnScreen(this.tmux.capture(s.target, 25)); } catch { return false; } },
+    }, bridgeOpts);
     this.bridge.on('peer-message', (m) => this.emit('peer-message', m));
     this.bridge.on('claim-event', (e) => this.emit('claim-event', e));
     this.bridge.on('relay', (e) => { // an oversized body is refused here, before it travels node -> hub -> node
