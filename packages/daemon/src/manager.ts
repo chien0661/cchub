@@ -1,4 +1,5 @@
 import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
 import path from 'node:path';
 import {
   Tmux, bridgeName, releaseClaims, sessionRoot, launchSession, loadSessions, saveSessions, removeWorktree, findProject, externalSessions, duplicateProcesses, gitCheckout, stopProcess, projectForDir, isDir, conversationCwd, ttyOf, appendMailbox, recentMailboxIds, writeRemotePeers, type BridgeMessage, type RemotePeer,
@@ -67,7 +68,8 @@ export type CreatedSession = Session & { warning?: string };
 
 /** What a mailbox line from another machine must look like before we write it into a local mailbox. */
 const SAFE_NAME = /^([a-z0-9_-]{1,64}|\*)$/i;
-const MAX_RELAY_BODY = 64 * 1024;
+export const MAX_RELAY_BODY = 64 * 1024;
+const clip = (v: unknown, n = 200) => (typeof v === 'string' ? v.slice(0, n) : undefined);
 const MAX_SEEN = 2000;
 
 export class SessionManager extends EventEmitter<ManagerEvents> {
@@ -85,6 +87,8 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
   private remotePeers: (RemotePeer & { project: string })[] = [];
   /** Relayed message ids already written per mailbox root (bounded; seeded from the mailbox tail). */
   private relaySeen = new Map<string, Set<string>>();
+  private remotePushedAt = new Date().toISOString();
+  private gitCache = new Map<string, { at: number; v: ReturnType<typeof gitCheckout> }>();
 
   constructor(readonly cfg: HubConfig, bridgeOpts: Partial<BridgeOptions> = {}) {
     super();
@@ -93,7 +97,10 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
     this.bridge = new BridgeWatcher({ list: () => this.list(), send: (s, text) => this.tmux.sendText(s.target, text) }, bridgeOpts);
     this.bridge.on('peer-message', (m) => this.emit('peer-message', m));
     this.bridge.on('claim-event', (e) => this.emit('claim-event', e));
-    this.bridge.on('relay', (e) => this.emit('relay', e));
+    this.bridge.on('relay', (e) => { // an oversized body is refused here, before it travels node -> hub -> node
+      if (e.msg.body.length > MAX_RELAY_BODY) this.relayFailed(e.project, e.msg, `message too long to relay (${Math.round(e.msg.body.length / 1024)} KB, max ${MAX_RELAY_BODY / 1024} KB)`);
+      else this.emit('relay', e);
+    });
     // watchers follow the live sessions: started with the first, stopped after the last
     this.on('session', () => { this.bridge.sync(); this.writeRemotePeerFiles(); });
     this.on('removed', () => this.bridge.sync());
@@ -135,14 +142,30 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
       seen.add(m.id);
       if (seen.size > MAX_SEEN) seen.delete(seen.values().next().value!);
       const { id, ts, from, to, type, task, thread, files, reply_to, body } = m;
-      appendMailbox(root, { id, ts, from, to, type, task, thread, files: Array.isArray(files) ? files.map(String).slice(0, 50) : undefined, reply_to, body, origin });
+      appendMailbox(root, { id, ts: clip(ts, 40) ?? new Date().toISOString(), from, to, type: clip(type, 40), task: clip(task), thread: clip(thread), files: Array.isArray(files) ? files.map((f) => String(f).slice(0, 300)).slice(0, 50) : undefined, reply_to: clip(reply_to, 64), body, origin });
       n++;
     }
     return n;
   }
 
+  /**
+   * A relayed message could not be delivered (`reason`, e.g. "machine win is offline"). The sender learns about it from a
+   * `failed` event in the project's events.jsonl (agent-bridge's events contract, read by bridge-notify) and a system
+   * reply in its mailbox, which the watcher nudges like any message.
+   */
+  relayFailed(project: string, msg: BridgeMessage, reason: string): void {
+    console.log(new Date().toISOString(), `relay ${msg?.id} (${msg?.from} -> ${msg?.to}) not delivered: ${reason}`);
+    for (const root of this.rootsOf(project)) {
+      try {
+        fs.appendFileSync(path.join(root, '.agent-bridge', 'events.jsonl'), JSON.stringify({ ts: new Date().toISOString(), task: clip(msg.task) ?? '', agent: 'cchub', phase: 'peer-chat', event: 'failed', reason: `not delivered: ${reason}`.slice(0, 500), artifact: '', session: '' }) + '\n');
+        if (SAFE_NAME.test(String(msg.from))) appendMailbox(root, { id: Math.random().toString(16).slice(2, 10), ts: new Date().toISOString(), from: 'cchub', to: String(msg.from), type: 'error', body: `not delivered: ${reason} (message ${msg.id} to ${msg.to})`, reply_to: msg.id } as BridgeMessage);
+      } catch { /* read-only repo: the log line above is all we can do */ }
+    }
+  }
+
   /** Sessions of the same projects on other machines (from the hub): written to remote-peers.json for agent-bridge's list_peers. */
   setRemotePeers(peers: (RemotePeer & { project: string })[]): void {
+    this.remotePushedAt = new Date().toISOString();
     this.remotePeers = peers.filter((p) => p && typeof p.project === 'string' && SAFE_NAME.test(String(p.name)));
     this.writeRemotePeerFiles();
   }
@@ -151,7 +174,7 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
     const roots = new Map<string, string>();
     for (const s of this.list()) if (s.status !== 'exited') roots.set(sessionRoot(s), s.project);
     for (const [root, project] of roots) {
-      try { writeRemotePeers(root, this.remotePeers.filter((p) => p.project === project).map(({ project: _p, ...p }) => p)); } catch { /* read-only repo: list_peers just lacks them */ }
+      try { writeRemotePeers(root, this.remotePeers.filter((p) => p.project === project).map(({ project: _p, ...p }) => p), this.remotePushedAt); } catch { /* read-only repo: list_peers just lacks them */ }
     }
   }
 
@@ -193,13 +216,22 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
     return warning ? { ...s, warning } : s; // the warning is not part of the stored session
   }
 
+  /** gitCheckout cached for a few seconds: create() asks about every live session. */
+  private checkout(dir: string) {
+    const hit = this.gitCache.get(dir);
+    if (hit && Date.now() - hit.at < 3000) return hit.v;
+    const v = gitCheckout(dir);
+    this.gitCache.set(dir, { at: Date.now(), v });
+    return v;
+  }
+
   /** Warn (never block) when a live session without a worktree already works on this git toplevel and branch. */
   private sameCheckoutWarning(cwd: string | undefined): string | undefined {
-    const here = cwd && gitCheckout(cwd);
+    const here = cwd && this.checkout(cwd);
     if (!here) return undefined;
     for (const o of this.list()) {
       if (o.status === 'exited' || o.worktree) continue;
-      const g = gitCheckout(o.cwd);
+      const g = this.checkout(o.cwd);
       if (g && g.top === here.top && g.branch === here.branch) return `⚠ ${o.id} already works on ${path.basename(here.top)}@${here.branch} here; use a worktree (wt) so you don't edit the same files`;
     }
     return undefined;

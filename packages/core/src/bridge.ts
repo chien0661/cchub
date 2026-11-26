@@ -189,14 +189,23 @@ export function readRemotePeers(root: string): RemotePeer[] {
   return Array.isArray(j.peers) ? j.peers : [];
 }
 
-/** Write remote-peers.json atomically (tmp + rename: the MCP server reads it on every call). Skips the write when nothing but timestamps changed. */
-export function writeRemotePeers(root: string, peers: RemotePeer[]): boolean {
+/** Remote peers older than this are ignored by agent-bridge (the hub refreshes the push at least every minute while linked). */
+export const REMOTE_PEERS_TTL_MS = 2 * 60_000;
+
+/**
+ * Write remote-peers.json atomically (tmp + rename: the MCP server reads it on every call). `pushedAt` is when the hub last
+ * confirmed the list (agent-bridge ignores the file once it is older than REMOTE_PEERS_TTL_MS). Skips an identical write.
+ */
+export function writeRemotePeers(root: string, peers: RemotePeer[], pushedAt: string = new Date().toISOString()): boolean {
   const strip = (l: RemotePeer[]) => JSON.stringify(l.map(({ updatedAt: _u, ...p }) => p));
   const file = remotePeersFile(root);
-  if (fs.existsSync(file) ? strip(readRemotePeers(root)) === strip(peers) : !peers.length) return false;
+  if (fs.existsSync(file)) {
+    const cur = readJson<{ pushedAt?: string }>(file, {});
+    if (strip(readRemotePeers(root)) === strip(peers) && (cur.pushedAt === pushedAt || !peers.length)) return false;
+  } else if (!peers.length) return false;
   fs.mkdirSync(bridgeDir(root), { recursive: true });
   const tmp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify({ peers }, null, 1));
+  fs.writeFileSync(tmp, JSON.stringify({ pushedAt, peers }, null, 1));
   fs.renameSync(tmp, file);
   return true;
 }

@@ -258,6 +258,8 @@ Mọi session CCHub chạy kèm MCP **agent-bridge** (từ kho `mcp-servers/agen
 **Nhiều máy (GĐ3).** Các session cùng **tên dự án** trên các máy khác nhau (hub + node) cũng nhắn được nhau:
 - Tin gửi tới `claude-<id>` không ở máy này, hoặc broadcast (`all`/`*`), được node chuyển lên hub; hub gửi tới máy sở hữu session đó (broadcast: mọi máy khác có dự án). Máy nhận ghi vào hộp thư của mình với cùng `id` và `origin: <máy>`, rồi nhắc người nhận như bình thường. Dòng có `origin` không bao giờ được chuyển tiếp lần nữa; mỗi id chỉ ghi một lần.
 - Hub ghi `remote-peers.json` (tên, máy, tiêu đề, trạng thái) vào thư mục bridge của mỗi máy khi danh sách session thay đổi, nên `list_peers` hiện thêm các peer `(remote: <máy>)`.
+- Khi link tới hub đứt, node xoá `remote-peers.json` (và hub xoá peer của máy vừa rời); hub xác nhận lại danh sách mỗi 60 giây, agent-bridge bỏ qua danh sách cũ hơn 2 phút (`pushedAt`) nên cảnh báo "no peer named" quay lại. Tin không gửi được (link đứt, máy đích offline, quá 64 KB) được ghi log, ghi sự kiện `failed` vào `.agent-bridge/events.jsonl` và gửi thư hệ thống `not delivered: …` (từ `cchub`) cho người gửi.
+- Vòng lặp giữa hai máy: mỗi máy tự đếm giới hạn lượt nhắc (tối đa ~2x ở hai phía); `/unmute` chỉ có tác dụng trên máy đang chạy lệnh.
 - **Claim không được chuyển giữa các máy** (mỗi máy có checkout riêng): hãy nhắn nhau để chia việc.
 - Cần máy hub chạy bản mới (node cũ không hiểu các method mới, hub bỏ qua và ghi log).
 

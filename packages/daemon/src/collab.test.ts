@@ -9,7 +9,7 @@ import { Fleet } from './nodes.js';
 import { startHub } from './hub.js';
 import { startLink } from './link.js';
 import { createServer } from './server.js';
-import { dupText, parseDupData } from './telegram.js';
+import { dupData, dupText, parseDupData } from './telegram.js';
 
 // The real agent-bridge server of the library dev clone (override: CCHUB_BRIDGE_SERVER).
 const SERVER = process.env.CCHUB_BRIDGE_SERVER ?? '/home/chiendv/Workspace/ai-template/cchub-library-dev/mcp-servers/agent-bridge-server/index.js';
@@ -79,6 +79,11 @@ describe('duplicate conversations (same machine)', () => {
     expect(parseDupData('my:host:aa11:123')).toEqual({ machine: 'my:host', id: 'aa11', pid: 123 });
     expect(parseDupData('nonsense')).toBeUndefined();
     expect(Buffer.byteLength(`dup:some-machine-name:aa11bb:4194304`)).toBeLessThan(64);
+    // a long machine name still gives callback data within Telegram's 64 bytes, and it parses back
+    const long = 'a-very-long-machine-name-of-a-windows-laptop-in-the-office';
+    const data = dupData(long, 'aa11bb', 4194304);
+    expect(Buffer.byteLength(data)).toBeLessThanOrEqual(64);
+    expect(parseDupData(data.slice(4))).toEqual({ machine: long, id: 'aa11bb', pid: 4194304 });
   });
 
   it('the exit scan runs from reconcile on its own period, not at construction', () => {
@@ -195,7 +200,7 @@ describe('fleet relay between a hub and a node', () => {
     const post = (root: string, id: string, from: string, to: string, extra: object = {}) =>
       fs.appendFileSync(path.join(root, '.agent-bridge', 'messages.jsonl'), JSON.stringify({ id, ts: new Date().toISOString(), from, to, type: 'info', body: `body ${id}`, ...extra }) + '\n');
     const close = () => { hubMgr.stopBridge(); nodeMgr.stopBridge(); link.close(); srv.close(); };
-    return { rootA, rootB, hubMgr, nodeMgr, fleet, nudges, topics, lines, post, close };
+    return { rootA, rootB, hubMgr, nodeMgr, fleet, nudges, topics, lines, post, close, link };
   }
 
   it('delivers node -> hub and hub -> node (thread fields kept, origin set), and mirrors each topic once', async () => {
@@ -267,6 +272,42 @@ describe('fleet relay between a hub and a node', () => {
     } finally { h.close(); }
   });
 
+  it('empties remote-peers.json on both sides when the link drops, and reports relays that cannot go (down link, offline target, oversized)', async () => {
+    const h = await harness();
+    try {
+      const peers = (root: string) => JSON.parse(fs.readFileSync(path.join(root, '.agent-bridge', 'remote-peers.json'), 'utf8')).peers;
+      const events = (root: string) => { try { return fs.readFileSync(path.join(root, '.agent-bridge', 'events.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; } };
+      await until(() => fs.existsSync(path.join(h.rootB, '.agent-bridge', 'remote-peers.json')) && peers(h.rootB).length === 1 && fs.existsSync(path.join(h.rootA, '.agent-bridge', 'remote-peers.json')) && peers(h.rootA).length === 2, 6000);
+      expect(JSON.parse(fs.readFileSync(path.join(h.rootB, '.agent-bridge', 'remote-peers.json'), 'utf8')).pushedAt).toMatch(/^\d{4}-/);
+
+      // an oversized body is refused at the origin: nothing travels, the sender is told
+      h.post(h.rootB, 'big1', 'claude-bb22', 'claude-aa11', { body: 'x'.repeat(70_000) });
+      await until(() => events(h.rootB).some((e) => e.event === 'failed' && /too long/.test(e.reason)));
+      expect(h.lines(h.rootA).some((l) => l.id === 'big1')).toBe(false);
+
+      h.link.close();
+      await until(() => peers(h.rootB).length === 0); // node side: the hub is unreachable
+      await until(() => peers(h.rootA).length === 0); // hub side: the departed machine's sessions are gone
+      h.nudges.length = 0;
+
+      // node -> hub while the link is down: logged, a failed event, and a system reply that nudges the sender
+      h.post(h.rootB, 'dn1', 'claude-bb22', 'claude-aa11');
+      await until(() => events(h.rootB).some((e) => e.event === 'failed' && /link to the hub is down/.test(e.reason)));
+      expect(events(h.rootB).find((e) => /link to the hub/.test(e.reason))).toMatchObject({ agent: 'cchub', phase: 'peer-chat', event: 'failed', task: '' });
+      await until(() => h.lines(h.rootB).some((l) => l.from === 'cchub' && l.reply_to === 'dn1'));
+      const reply = h.lines(h.rootB).find((l) => l.from === 'cchub' && l.reply_to === 'dn1');
+      expect(reply).toMatchObject({ to: 'claude-bb22', type: 'error' });
+      expect(reply.body).toContain('not delivered');
+      await until(() => h.nudges.some(([id]) => id === 'bb22'));
+      expect(h.lines(h.rootA).some((l) => l.id === 'dn1')).toBe(false);
+
+      // hub -> a machine that is offline: the hub's own sender is told
+      h.post(h.rootA, 'dn2', 'claude-aa11', 'claude-bb22');
+      await until(() => events(h.rootA).some((e) => e.event === 'failed' && /offline/.test(e.reason)));
+      await until(() => h.lines(h.rootA).some((l) => l.from === 'cchub' && l.to === 'claude-aa11' && /offline/.test(l.body)));
+    } finally { h.close(); }
+  });
+
   it('tells each machine about the sessions on the others (remote-peers.json)', async () => {
     const h = await harness();
     try {
@@ -311,6 +352,13 @@ describe.skipIf(!have)('agent-bridge 1.2 remote peers (needs the library dev clo
       const sent = await s.call('send_message', { to: 'claude-zz99', body: 'hello across machines', wake: false });
       expect(sent).toMatch(/^sent [0-9a-f]+ to claude-zz99/);
       expect(sent).not.toContain('no peer named');
+      // a list the daemon stopped confirming (link lost, daemon gone) is ignored: the peer is unknown again
+      const peer = { name: 'claude-zz99', machine: 'win', title: 'fix login', status: 'working', updatedAt: new Date().toISOString() };
+      fs.writeFileSync(path.join(dir, 'remote-peers.json'), JSON.stringify({ pushedAt: new Date(Date.now() - 3 * 60_000).toISOString(), peers: [peer] }));
+      expect(await s.call('list_peers')).not.toContain('remote');
+      expect(await s.call('send_message', { to: 'claude-zz99', body: 'x', wake: false })).toContain('no peer named "claude-zz99"');
+      fs.writeFileSync(path.join(dir, 'remote-peers.json'), JSON.stringify({ pushedAt: new Date().toISOString(), peers: [peer] }));
+      expect(await s.call('list_peers')).toContain('(remote: win)');
       fs.writeFileSync(path.join(dir, 'remote-peers.json'), '{ broken'); // a damaged file never breaks the tools
       expect(await s.call('list_peers')).toContain('claude-aa11 (me)');
     } finally { s.close(); }

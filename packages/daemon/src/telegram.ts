@@ -186,8 +186,19 @@ async function downloadFile(bot: Bot, token: string, fileId: string, name?: stri
 /** Topic warning for a second process on a CCHub session's conversation. */
 export const dupText = (pid: number, where: string) => `⚠ This conversation is also open outside CCHub (pid ${pid}, ${where}). Two copies write the same history.`;
 /** Callback data dup:<machine>:<id>:<pid> (≤ 64 bytes; parsed from the right). */
-export const dupKeyboard = (machine: string, id: string, pid: number) => new InlineKeyboard().text('🛑 Stop the outside copy', `dup:${machine}:${id}:${pid}`);
+const dupTokens = new Map<string, { machine: string; id: string; pid: number }>();
+/** Callback data stays within Telegram's 64 bytes: a long machine name goes through a short in-memory key. */
+export function dupData(machine: string, id: string, pid: number): string {
+  const direct = `dup:${machine}:${id}:${pid}`;
+  if (Buffer.byteLength(direct) <= 64) return direct;
+  const key = `~${pid}-${id}`;
+  dupTokens.set(key, { machine, id, pid });
+  if (dupTokens.size > 200) dupTokens.delete(dupTokens.keys().next().value!);
+  return `dup:${key}`;
+}
+export const dupKeyboard = (machine: string, id: string, pid: number) => new InlineKeyboard().text('🛑 Stop the outside copy', dupData(machine, id, pid));
 export function parseDupData(rest: string): { machine: string; id: string; pid: number } | undefined {
+  if (rest.startsWith('~')) return dupTokens.get(rest);
   const i = rest.lastIndexOf(':');
   const pid = Number(rest.slice(i + 1));
   const { machine, id } = splitKey(rest.slice(0, i));
@@ -384,7 +395,12 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
   fleet.on('duplicate', (machine, d) => {
     const s = fleet.find(`${machine}:${d.id}`);
     if (!s) return;
-    void sendToSession(s, dupText(d.pid, d.tty ?? d.cwd), { reply_markup: dupKeyboard(machine, d.id, d.pid) });
+    void (async () => { // the topic may not exist yet or Telegram may fail: try again a few times
+      for (let i = 0; i < 4; i++) {
+        if (await sendToSession(s, dupText(d.pid, d.tty ?? d.cwd), { reply_markup: dupKeyboard(machine, d.id, d.pid) })) return;
+        await new Promise((r) => setTimeout(r, 15_000));
+      }
+    })();
   });
   fleet.on('peer-message', (machine, m) => {
     if (m.notice) { // loop guard: always shown, with sound

@@ -53,6 +53,8 @@ export interface NodeApi {
   stopDuplicate(pid: number, id?: string): Promise<{ pid: number; id: string }>;
   /** Write a relayed bridge message (from machine `origin`) into the local mailbox of `project`; returns how many mailboxes took it. */
   relayIn(project: string, msg: BridgeMessage, origin: string): Promise<number>;
+  /** A relayed message could not be delivered: tell its sender (events.jsonl + mailbox reply) on that machine. */
+  relayFailed(project: string, msg: BridgeMessage, reason: string): Promise<void>;
   /** Sessions of the same projects on other machines, for agent-bridge's list_peers. */
   setRemotePeers(peers: (RemotePeer & { project: string })[]): Promise<void>;
   /** Claude plan usage of the account logged in on that machine. */
@@ -66,7 +68,7 @@ export interface NodeApi {
 }
 
 /** Methods a hub may invoke on a node over the link. */
-export const NODE_METHODS = ['projects', 'create', 'send', 'keys', 'interrupt', 'screen', 'kill', 'resume', 'trust', 'upload', 'libraryPull', 'fetchFile', 'externals', 'adopt', 'usage', 'peers', 'board', 'mute', 'stopDuplicate', 'relayIn', 'setRemotePeers'] as const;
+export const NODE_METHODS = ['projects', 'create', 'send', 'keys', 'interrupt', 'screen', 'kill', 'resume', 'trust', 'upload', 'libraryPull', 'fetchFile', 'externals', 'adopt', 'usage', 'peers', 'board', 'mute', 'stopDuplicate', 'relayIn', 'relayFailed', 'setRemotePeers'] as const;
 
 export function saveUpload(sessionId: string, name: string, data: Buffer): string {
   const dir = path.join(paths.home, 'uploads', sessionId.replace(/[^\w-]/g, '_'));
@@ -108,6 +110,7 @@ export class LocalNode implements NodeApi {
   async mute(id: string, minutes: number) { return this.mgr.mute(id, minutes); }
   stopDuplicate(pid: number, id?: string) { return this.mgr.stopDuplicate(pid, id); }
   async relayIn(project: string, msg: BridgeMessage, origin: string) { return this.mgr.relayIn(project, msg, origin); }
+  async relayFailed(project: string, msg: BridgeMessage, reason: string) { this.mgr.relayFailed(project, msg, reason); }
   async setRemotePeers(peers: (RemotePeer & { project: string })[]) { this.mgr.setRemotePeers(peers); }
 }
 
@@ -148,6 +151,7 @@ export class RemoteNode implements NodeApi {
   mute(id: string, minutes: number) { return this.call<{ id: string; until?: string }>('mute', [id, minutes]); }
   stopDuplicate(pid: number, id?: string) { return this.call<{ pid: number; id: string }>('stopDuplicate', [pid, id], 30_000); }
   relayIn(project: string, msg: BridgeMessage, origin: string) { return this.call<number>('relayIn', [project, msg, origin]); }
+  async relayFailed(project: string, msg: BridgeMessage, reason: string) { await this.call('relayFailed', [project, msg, reason]); }
   async setRemotePeers(peers: (RemotePeer & { project: string })[]) { await this.call('setRemotePeers', [peers]); }
 }
 
@@ -179,8 +183,11 @@ export class Fleet extends EventEmitter<FleetEvents> {
   private pushed = new Map<string, string>();
   private pushTimer?: NodeJS.Timeout;
 
-  constructor(readonly localMachine: string) {
+  constructor(readonly localMachine: string, refreshMs = 60_000) {
     super();
+    // the nodes ignore a remote-peers list that is not re-confirmed within ~2 minutes
+    const refresh = setInterval(() => { this.pushed.clear(); void this.pushRemotePeers(); }, refreshMs);
+    refresh.unref();
     // every machine's list_peers should know the project's sessions elsewhere: refresh (debounced) when sessions or machines change
     const later = () => { clearTimeout(this.pushTimer); this.pushTimer = setTimeout(() => void this.pushRemotePeers(), 500); this.pushTimer.unref(); };
     this.on('session', later);
@@ -214,13 +221,22 @@ export class Fleet extends EventEmitter<FleetEvents> {
     const to = String(msg.to).toLowerCase();
     const id = sessionIdOfPeer(to);
     for (const n of this.nodes.values()) {
-      if (n.machine === from || !n.online) continue;
+      if (n.machine === from) continue;
       const rcpt = n.sessions().filter((s) => s.project === project && s.status !== 'exited' && (isBroadcast(to) || s.id.toLowerCase() === id));
       if (!rcpt.length) continue;
+      if (!n.online) { this.relayFailed(from, project, msg, `machine ${n.machine} is offline`); continue; }
       n.relayIn(project, msg, from).then((count) => {
         if (count) this.emit('peer-message', n.machine, { from: String(msg.from), to: String(msg.to), body: oneLine(msg.body, 300), project, toIds: rcpt.map((s) => s.id) });
-      }).catch((e) => console.log(new Date().toISOString(), `relay ${msg.id} to ${n.machine} failed: ${e.message}`));
+      }).catch((e) => this.relayFailed(from, project, msg, `${n.machine}: ${e.message}`));
     }
+  }
+
+  /** Tell the sender's machine that a relay failed (best effort: if that machine is gone too, only the log remains). */
+  private relayFailed(from: string, project: string, msg: BridgeMessage, reason: string): void {
+    console.log(new Date().toISOString(), `relay ${msg.id} from ${from} not delivered: ${reason}`);
+    const origin = this.nodes.get(from);
+    if (!origin?.online) return;
+    origin.relayFailed(project, msg, reason).catch((e) => console.log(new Date().toISOString(), `relay failure notice to ${from} failed: ${e.message}`));
   }
 
   add<T extends NodeApi>(n: T): T { this.nodes.set(n.machine, n); return n; }
@@ -263,6 +279,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
   /** Register this daemon's own sessions and route their events through the fleet. */
   attachLocal(mgr: SessionManager): LocalNode {
     const n = this.add(new LocalNode(this.localMachine, mgr));
+    mgr.setRemotePeers([]); // clear a list left by an earlier run
     const tag = (s: Session): FSession => ({ ...s, machine: this.localMachine });
     mgr.on('session', (s) => this.emit('session', tag(s)));
     mgr.on('removed', (s) => this.emit('removed', tag(s)));
