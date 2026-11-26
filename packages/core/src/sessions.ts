@@ -11,7 +11,7 @@ import { paths } from './paths.js';
 import { isDir, readJson, writeJson } from './fsutil.js';
 import { run } from './exec.js';
 import { findProject, listProjects } from './registry.js';
-import type { HubConfig } from './config.js';
+import { questionTimeout, type HubConfig } from './config.js';
 import { bridgeClaimsModule, bridgeDir, ensureBridgeIgnored, writeBridgeMcp } from './bridge.js';
 
 export type SessionStatus = 'starting' | 'idle' | 'working' | 'waiting' | 'exited';
@@ -389,7 +389,7 @@ export function writeBridgeSettings(cfg: HubConfig): string {
       PreToolUse: [{ matcher: 'Edit|Write|MultiEdit|NotebookEdit', hooks: [{ type: 'command', command: process.execPath, args: [guardScriptFile()], timeout: 5 }] }],
       SessionEnd: hook('SessionEnd', 5),
       // Held open by the daemon while waiting for a remote Allow/Deny (Telegram).
-      PermissionRequest: hook('PermissionRequest', cfg.telegram.permissionTimeout + 10),
+      PermissionRequest: hook('PermissionRequest', questionTimeout(cfg) + 10), // the daemon decides; this is only the ceiling
     },
   };
   writeJson(bridgeSettingsFile(), settings);
