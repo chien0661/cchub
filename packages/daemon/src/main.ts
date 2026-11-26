@@ -66,11 +66,13 @@ async function main() {
     process.exit(1);
   });
 
+  mgr.startBridge();
   const timer = setInterval(() => { try { mgr.reconcile(); } catch (e: any) { log('reconcile:', e.message); } }, 5000);
   const pidFile = path.join(paths.home, 'daemon.pid');
   fs.writeFileSync(pidFile, String(process.pid));
   const stop = () => {
     clearInterval(timer);
+    mgr.stopBridge();
     link?.close();
     try { fs.unlinkSync(pidFile); } catch { /* ignore */ }
     server.close(() => process.exit(0));

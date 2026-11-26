@@ -12,6 +12,7 @@ import { isDir, readJson, writeJson } from './fsutil.js';
 import { run } from './exec.js';
 import { findProject, listProjects } from './registry.js';
 import type { HubConfig } from './config.js';
+import { bridgeDir, writeBridgeMcp } from './bridge.js';
 
 export type SessionStatus = 'starting' | 'idle' | 'working' | 'waiting' | 'exited';
 
@@ -280,8 +281,23 @@ if (!req.files.length && !req.text) { console.error(USAGE); process.exit(2); }
 })();
 `;
 
-/** Appended to Claude's system prompt in CCHub sessions when Telegram is reachable. */
-export function sessionSystemPrompt(): string {
+/** Appended to Claude's system prompt in CCHub sessions: Telegram part (when reachable) and the peer-session part (agent-bridge). */
+export function sessionSystemPrompt(o: { telegram?: boolean; bridge?: boolean; title?: string } = {}): string {
+  const { telegram = true, bridge = false } = o;
+  return [telegram && telegramPrompt(), bridge && bridgePrompt(o.title)].filter(Boolean).join('\n\n');
+}
+
+/** Kept short: every token is paid in every session. */
+function bridgePrompt(title?: string): string {
+  return `# Working with other sessions
+Other Claude sessions of this project may run at the same time (agent-bridge MCP, peers named claude-<id>). Use it instead of Claude Code's native cross-session messages, which can wait for approval.
+- At start call set_identity with label${title ? ` "${title}"` : ''}; update it when you know your task.
+- Before large or shared work (many files, a DB, ports, preview servers) call list_peers; if someone overlaps, agree who does what with send_message before editing.
+- Keep messages short; name files by path. Never reply to plain acknowledgements (ok, thanks, done): silence ends the thread.
+- A typed line "[agent-bridge] … call read_inbox" means: call read_inbox and act on it.`;
+}
+
+function telegramPrompt(): string {
   const cmd = sendScriptFile();
   return `# CCHub: showing your work on Telegram
 This Claude Code session is run by CCHub. The user often follows it from Telegram on their phone: they see your final reply there but cannot see this terminal or open files on this machine.
@@ -311,7 +327,7 @@ export function writeBridgeSettings(cfg: HubConfig): string {
     hooks: [{ type: 'command', command: process.execPath, args: [hookScriptFile(), event, String(timeout)], timeout: timeout + 2 }],
   }];
   const settings = {
-    permissions: { allow: [`Bash(${sendScriptFile()}:*)`, `Bash(${sendScriptFile()})`, 'Bash(~/.cchub/bin/send-to-telegram:*)'] },
+    permissions: { allow: [`Bash(${sendScriptFile()}:*)`, `Bash(${sendScriptFile()})`, 'Bash(~/.cchub/bin/send-to-telegram:*)', 'mcp__agent-bridge__*'] },
     hooks: {
       SessionStart: hook('SessionStart', 5),
       UserPromptSubmit: hook('UserPromptSubmit', 5),
@@ -376,19 +392,24 @@ export function launchSession(cfg: HubConfig, tmux: Tmux, projectName: string, o
     worktree = { repo: project.path, branch: wt.branch };
   }
   const settingsFile = writeBridgeSettings(cfg);
+  // agent-bridge: identity claude-<id>; the mailbox is the main repo's, so worktree sessions share it
+  const mcpFile = writeBridgeMcp();
+  const title = opts.title ?? `${project.name} #${id}`;
   const env = {
     ...parseEnvFile(path.join(project.path, '.env')),
     CCHUB_SESSION: id,
     CCHUB_PROJECT: project.name,
+    ...(mcpFile ? { AGENT_NAME: 'claude', AGENT_TAG: id, AGENT_BRIDGE_DIR: bridgeDir(project.path) } : {}),
   };
   const telegram = !!(cfg.telegram.token || cfg.link);
-  const cmd = [cfg.claudeCommand, '--settings', settingsFile, ...(telegram ? ['--append-system-prompt', sessionSystemPrompt()] : []), ...(opts.resume ? ['--resume', opts.resume] : opts.continueLast ? ['--continue'] : []), ...(opts.claudeArgs ?? [])];
+  const prompt = sessionSystemPrompt({ telegram, bridge: !!mcpFile, title });
+  const cmd = [cfg.claudeCommand, '--settings', settingsFile, ...(mcpFile ? ['--mcp-config', mcpFile] : []), ...(prompt ? ['--append-system-prompt', prompt] : []), ...(opts.resume ? ['--resume', opts.resume] : opts.continueLast ? ['--continue'] : []), ...(opts.claudeArgs ?? [])];
   const tSession = tmuxName(project.name);
   const window = `s-${id}`; // non-numeric so tmux never reads it as a window index
   tmux.newWindow(tSession, window, cwd, env, cmd);
   const now = new Date().toISOString();
   return {
-    id, project: project.name, title: opts.title ?? `${project.name} #${id}`, cwd, target: `=${tSession}:${window}`,
+    id, project: project.name, title, cwd, target: `=${tSession}:${window}`,
     worktree, status: 'starting', claudeSessionId: opts.resume, createdAt: now, updatedAt: now,
   };
 }

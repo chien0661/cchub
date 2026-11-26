@@ -510,3 +510,191 @@ describe('friendly replies', () => {
     expect(order).toEqual([1, -1, 2, -2, 3, -3]);
   });
 });
+
+describe('agent-bridge between sessions', () => {
+  const until = async (cond: () => boolean, ms = 2000) => { for (let i = 0; i < ms / 10 && !cond(); i++) await new Promise((r) => setTimeout(r, 10)); expect(cond()).toBe(true); };
+  const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+  /** Two or three fake sessions of one project sharing one mailbox in a temp dir. */
+  async function setup(opts: Record<string, number> = {}, sessions = ['aa11', 'bb22', 'cc33']) {
+    const { BridgeWatcher } = await import('./bridge.js');
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cchub-bridge-'));
+    fs.mkdirSync(path.join(root, '.agent-bridge'));
+    const file = path.join(root, '.agent-bridge', 'messages.jsonl');
+    fs.writeFileSync(file, JSON.stringify({ id: 'old', ts: '', from: 'opencode', to: 'all', body: 'before start' }) + '\n');
+    const list = sessions.map((id, i) => fakeSession(id, { cwd: root, status: 'idle', createdAt: `2026-01-0${i + 1}T00:00:00Z` }));
+    const sent: [string, string][] = [];
+    const w = new BridgeWatcher({ list: () => list, send: async (s, t) => { sent.push([s.id, t]); }, log: () => {} }, { batchMs: 30, pollMs: 20, ...opts });
+    const events: any[] = [];
+    w.on('peer-message', (m) => events.push(m));
+    const post = (from: string, to: string, body: string) =>
+      fs.appendFileSync(file, JSON.stringify({ id: Math.random().toString(16).slice(2, 10), ts: new Date().toISOString(), from, to, type: 'info', body }) + '\n');
+    w.start();
+    return { w, list, sent, events, post, file, root };
+  }
+
+  it('routes direct, broadcast (not back to the sender) and plain "claude" to the oldest session, tailing from the end', async () => {
+    const { w, sent, events, post } = await setup();
+    try {
+      post('claude-aa11', 'claude-bb22', 'take the api');
+      await until(() => sent.length === 1);
+      expect(sent[0]).toEqual(['bb22', '[agent-bridge] 1 new message(s) from claude-aa11 — call read_inbox']);
+      post('claude-bb22', 'all', 'who has the db?');
+      await until(() => sent.length === 3);
+      expect(sent.slice(1).map(([id]) => id).sort()).toEqual(['aa11', 'cc33']); // not bb22
+      post('opencode', 'claude', 'status?');
+      await until(() => sent.length === 4);
+      expect(sent[3][0]).toBe('aa11'); // oldest
+      expect(sent[3][1]).toContain('status?'); // plain "claude" is not in a claude-<id> inbox: the text travels along
+      expect(sent.some(([, t]) => t.includes('before start'))).toBe(false); // mail from before startup is not replayed
+      expect(events[0]).toMatchObject({ from: 'claude-aa11', to: 'claude-bb22', project: 'p', fromId: 'aa11', toIds: ['bb22'] });
+      expect(events[1]).toMatchObject({ to: 'all', fromId: 'bb22', toIds: ['aa11', 'cc33'] });
+      expect(events[2]).toMatchObject({ from: 'opencode', fromId: undefined, toIds: ['aa11'] });
+    } finally { w.stop(); }
+  });
+
+  it('holds a nudge while a dialog is open and delivers it afterwards', async () => {
+    const { w, list, sent, post } = await setup();
+    try {
+      list[1].status = 'waiting';
+      post('claude-aa11', 'claude-bb22', 'hello');
+      await wait(200);
+      expect(sent).toEqual([]);
+      list[1].status = 'working'; // busy is fine: Claude Code queues typed input
+      w.sync();
+      await until(() => sent.length === 1);
+      expect(sent[0][0]).toBe('bb22');
+    } finally { w.stop(); }
+  });
+
+  it('batches messages for one recipient into a single nudge', async () => {
+    const { w, sent, post } = await setup({ batchMs: 150 });
+    try {
+      post('claude-aa11', 'claude-cc33', 'one');
+      post('claude-bb22', 'claude-cc33', 'two');
+      post('claude-aa11', 'claude-cc33', 'three');
+      await until(() => sent.length >= 1);
+      await wait(300);
+      expect(sent).toEqual([['cc33', '[agent-bridge] 3 new message(s) from claude-aa11, claude-bb22 — call read_inbox']]);
+    } finally { w.stop(); }
+  });
+
+  it('limits nudges per sender->recipient pair and honours mute', async () => {
+    const { w, sent, events, post } = await setup({ rateMax: 2, batchMs: 10 });
+    try {
+      for (let i = 0; i < 4; i++) { post('claude-aa11', 'claude-bb22', `m${i}`); await wait(80); }
+      expect(sent.filter(([id]) => id === 'bb22')).toHaveLength(2);
+      expect(events).toHaveLength(4); // the mirror still shows everything
+      post('claude-cc33', 'claude-bb22', 'other pair');
+      await until(() => sent.length === 3);
+
+      expect(w.mute('cc33', 5).until).toBeTruthy();
+      post('claude-aa11', 'claude-cc33', 'muted');
+      await wait(150);
+      expect(sent).toHaveLength(3);
+      w.mute('cc33', 0);
+      post('claude-bb22', 'claude-cc33', 'unmuted');
+      await until(() => sent.length === 4);
+      expect(sent[3][0]).toBe('cc33');
+    } finally { w.stop(); }
+  });
+
+  it('stops watching when no sessions remain, and lists peers with their label', async () => {
+    const { w, list, root } = await setup();
+    fs.mkdirSync(path.join(root, '.agent-bridge', 'peers'));
+    fs.writeFileSync(path.join(root, '.agent-bridge', 'peers', 'claude-aa11.json'), JSON.stringify({ name: 'claude-aa11', pid: process.pid, label: 'api work' }));
+    fs.writeFileSync(path.join(root, '.agent-bridge', 'peers', 'opencode.json'), JSON.stringify({ name: 'opencode', pid: process.pid }));
+    try {
+      const peers = w.peers('p');
+      expect(peers.find((x) => x.id === 'aa11')).toMatchObject({ name: 'claude-aa11', label: 'api work', alive: true });
+      expect(peers.find((x) => x.id === 'bb22')).toMatchObject({ alive: false });
+      expect(peers.find((x) => x.name === 'opencode')).toMatchObject({ alive: true });
+      expect(w['poller']).toBeDefined();
+      for (const s of list) s.status = 'exited';
+      w.sync();
+      expect(w['poller']).toBeUndefined();
+      expect(w['roots'].size).toBe(0);
+    } finally { w.stop(); }
+  });
+
+  it('formats the Telegram mirror line and the /peers list', async () => {
+    const { peerLine } = await import('./bridge.js');
+    const { peersText } = await import('./telegram.js');
+    expect(peerLine({ from: 'claude-ab12', to: 'claude-cd34', body: 'take the\n  api   routes' })).toBe('↔️ claude-ab12 → claude-cd34: take the api routes');
+    expect(peerLine({ from: 'a', to: 'all', body: 'x'.repeat(500) }).length).toBeLessThan(340);
+    expect(peersText([{ name: 'claude-aa11', id: 'aa11', project: 'p', title: 'T', status: 'working', label: 'api', alive: true, muted: true }, { name: 'opencode', project: 'p', alive: true }], 'aa11'))
+      .toBe('🔵 claude-aa11 (this one) · T — api 🔇\n🔌 opencode');
+  });
+
+  it('relays peer messages from a node to the hub fleet', async () => {
+    const { Fleet } = await import('./nodes.js');
+    const { startHub } = await import('./hub.js');
+    const { startLink } = await import('./link.js');
+    const { hashToken } = await import('@cchub/core');
+    const fleet = new Fleet('linux');
+    const srv = await startHub(() => ({ host: '127.0.0.1', port: 0, machines: { win: { tokenHash: hashToken('t'), addedAt: '' } } }), fleet, () => {});
+    const mgr = manager([fakeSession('ee5', { status: 'idle' })]);
+    const link = startLink({ url: `ws://127.0.0.1:${(srv.address() as any).port}`, token: 't', machine: 'win', permissionTimeout: 5 }, mgr, () => {});
+    try {
+      await until(() => fleet.node('win').online);
+      const got: any[] = [];
+      fleet.on('peer-message', (machine, m) => got.push([machine, m.from, m.toIds]));
+      mgr.emit('peer-message', { from: 'claude-ee5', to: 'all', body: 'hi', project: 'p', fromId: 'ee5', toIds: ['ff6'] });
+      await until(() => got.length === 1);
+      expect(got[0]).toEqual(['win', 'claude-ee5', ['ff6']]);
+    } finally { link.close(); srv.close(); }
+  });
+});
+
+describe('launchSession with agent-bridge', () => {
+  /** Captures what would be started in tmux. */
+  function fakeTmux() {
+    const calls: { session: string; window: string; cwd: string; env: Record<string, string>; command: string[] }[] = [];
+    return { calls, tmux: { newWindow: (session: string, window: string, cwd: string, env: Record<string, string>, command: string[]) => { calls.push({ session, window, cwd, env, command }); } } as any };
+  }
+  const flag = (cmd: string[], name: string) => cmd[cmd.indexOf(name) + 1];
+
+  it('adds the MCP config, identity env and prompt; worktree sessions share the main repo mailbox', async () => {
+    const { launchSession, upsertProject, bridgeMcpFile, bridgeServerFile } = await import('@cchub/core');
+    const { execFileSync } = await import('node:child_process');
+    fs.mkdirSync(path.dirname(bridgeServerFile()), { recursive: true });
+    fs.writeFileSync(bridgeServerFile(), '// fake server');
+    const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'cchub-repo-'));
+    const git = (...a: string[]) => execFileSync('git', ['-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@t', ...a]);
+    git('init', '-q', '-b', 'main'); git('commit', '-q', '--allow-empty', '-m', 'init');
+    upsertProject({ name: 'bridged', path: repo, plugins: [], addedAt: '' });
+    const cfg = { ...loadConfig(), claudeCommand: 'claude' };
+
+    const plain = fakeTmux();
+    const s1 = launchSession(cfg, plain.tmux, 'bridged', { title: 'api work' });
+    const c1 = plain.calls[0];
+    expect(flag(c1.command, '--mcp-config')).toBe(bridgeMcpFile());
+    expect(JSON.parse(fs.readFileSync(bridgeMcpFile(), 'utf8')).mcpServers['agent-bridge']).toEqual({ command: process.execPath, args: [bridgeServerFile()] });
+    expect(c1.env).toMatchObject({ AGENT_NAME: 'claude', AGENT_TAG: s1.id, AGENT_BRIDGE_DIR: path.join(repo, '.agent-bridge'), CCHUB_SESSION: s1.id });
+    expect(JSON.parse(fs.readFileSync(path.join(process.env.CCHUB_HOME!, 'bridge-settings.json'), 'utf8')).permissions.allow).toContain('mcp__agent-bridge__*');
+
+    // not logged into Telegram: the prompt still carries the peer-session part, not the Telegram one
+    const prompt = flag(c1.command, '--append-system-prompt');
+    expect(prompt).toContain('Working with other sessions');
+    expect(prompt).toContain('"api work"');
+    expect(prompt).not.toContain('send-to-telegram');
+
+    const wt = fakeTmux();
+    const s2 = launchSession(cfg, wt.tmux, 'bridged', { worktree: true });
+    expect(s2.cwd).not.toBe(repo);
+    expect(wt.calls[0].cwd).toBe(s2.cwd);
+    expect(wt.calls[0].env.AGENT_BRIDGE_DIR).toBe(path.join(repo, '.agent-bridge')); // main repo, not the worktree
+    expect(wt.calls[0].env.AGENT_TAG).toBe(s2.id);
+  });
+
+  it('skips the bridge when the library has no agent-bridge server', async () => {
+    const { launchSession, upsertProject, bridgeMcpFile } = await import('@cchub/core');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cchub-nobridge-'));
+    upsertProject({ name: 'nobridge', path: dir, plugins: [], addedAt: '' });
+    const t = fakeTmux();
+    launchSession({ ...loadConfig(), claudeCommand: 'claude' }, t.tmux, 'nobridge');
+    expect(t.calls[0].command).not.toContain('--mcp-config');
+    expect(t.calls[0].env.AGENT_NAME).toBeUndefined();
+    expect(fs.existsSync(bridgeMcpFile())).toBe(false);
+  });
+});

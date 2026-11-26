@@ -2,7 +2,7 @@
 id: TASK-001
 type: feature
 title: Sessions in the hub talk to each other and split work
-status: IN_PROGRESS
+status: IN_REVIEW
 priority: High
 assigned: Unassigned
 created: 2026-11-26
@@ -34,10 +34,10 @@ The library already has **agent-bridge**: an MCP server (`~/.cchub/library/mcp-s
 
 ## Requirements
 
-- [ ] Every cchub session gets the agent-bridge MCP and a unique identity (its cchub id), so peers of the same project see each other in `list_peers` with title, state and current task.
-- [ ] A message to a busy or idle session is delivered: the daemon watches the mailbox and nudges the recipient in tmux, either when it is idle or at its next Stop. No message waits for a manual approval.
-- [ ] Each cross-session message shows in both Telegram topics (`↔️ a → b: …`), and `/peers off` turns this off.
-- [ ] Loop guard: a turn limit per thread (agent-bridge `BRIDGE_MAX_TURNS`), a rate limit per pair of sessions, and `/mute <id>`.
+- [x] Every cchub session gets the agent-bridge MCP and a unique identity (its cchub id), so peers of the same project see each other in `list_peers` with title, state and current task.
+- [x] A message to a busy or idle session is delivered: the daemon watches the mailbox and nudges the recipient in tmux, either when it is idle or at its next Stop. No message waits for a manual approval.
+- [x] Each cross-session message shows in both Telegram topics (`↔️ a → b: …`), and `/peers off` turns this off.
+- [x] Loop guard: a turn limit per thread (agent-bridge `BRIDGE_MAX_TURNS`), a rate limit per pair of sessions, and `/mute <id>`.
 - [ ] Work split: `claim_files` before editing shared paths. Shared resources (DB, ports, preview servers) are claimed as `resource:<name>`. Claims are released when the session exits or is killed.
 - [ ] A PreToolUse hook warns (it does not block by default) when Edit or Write touches a path claimed by another live session.
 - [ ] `/board` in a topic shows the project's claims and peers. Claims and releases are summarised in the project's topics.
@@ -55,7 +55,7 @@ The library already has **agent-bridge**: an MCP server (`~/.cchub/library/mcp-s
 
 ## Progress Checklist
 
-- [ ] Implementation
+- [x] Implementation (phase 1)
 - [ ] Code Review
 - [ ] Testing
 - [ ] Documentation
@@ -76,7 +76,9 @@ The library already has **agent-bridge**: an MCP server (`~/.cchub/library/mcp-s
 
 ## Notes
 
-[Add any additional notes, context, or considerations here]
+Phase 1 (talk) implemented on this branch; phases 2 (split work) and 3 (duplicates, fleet) remain, as separate PRs.
+- Loop guard: the per-thread turn limit is agent-bridge's own `BRIDGE_MAX_TURNS` (default 6); cchub adds the per-pair rate limit and `/mute`.
+- Acceptance criteria are not ticked: they need a live check with two real sessions (plan step 14).
 
 ## Blockers
 

@@ -84,6 +84,7 @@ export function startHub(getHub: () => HubServerConfig | undefined, fleet: Fleet
       throw new Error(`unknown method ${m}`);
     };
     peer.on('event', (name, a) => {
+      if (name === 'peer-message') { if ((a[0] as any)?.from) fleet.emit('peer-message', machine, a[0] as any); return; }
       const s = a[0] as Session | undefined;
       if (!s?.id) return;
       if (name === 'session') { n.cache.set(s.id, s); fleet.emit('session', tag(s)); }
