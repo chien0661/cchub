@@ -134,3 +134,6 @@ There is one Major issue: `/board`, a phase-2 deliverable, gives no answer once 
 1. Cap and split the `/board` output, and add a test (Issue 1).
 2. Recommended: un-skip the static hook test and vendor a `claims.mjs` fixture (item 2), and label expiry separately from release (item 3).
 3. Re-run `npm run build && npx vitest run packages` and set the status back to IN_REVIEW.
+
+## Re-review (2026-11-26, orchestrator)
+I checked e6222f9. `/board` is grouped by owner, capped at 50 claims and chunked at 3800 characters in General and in topics, with a test for 70 claims. Expired claims are reported as "lost". `board` and `peers` strip control characters. Static tests no longer skip. 63/63 pass. **APPROVED → IN_TESTING.**
