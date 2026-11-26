@@ -388,6 +388,15 @@ program.command('adopt [ref]')
     if (o.attach) d.tmuxAttach(s);
   }));
 
+program.command('peers [project]').description('Sessions of a project and how to reach them (agent-bridge)')
+  .action(act(async (project?: string) => {
+    const list = await d.api<any[]>('GET', `/api/peers${project ? `?project=${encodeURIComponent(project)}` : ''}`);
+    if (!list.length) return console.log('no running sessions');
+    for (const p of list) {
+      console.log(`${p.id ? d.statusIcon(p.status) : '🔌'} ${p.name.padEnd(18)} ${p.project.padEnd(18)} ${c.dim(p.title ?? '')}${p.label && p.label !== p.title ? ` — ${p.label}` : ''}${p.muted ? c.warn(' muted') : ''}${p.id && !p.alive ? c.dim(' (bridge not started)') : ''}`);
+    }
+  }));
+
 program.command('usage').description('Claude plan usage on this machine (same numbers as /usage in Claude)').action(act(async () => {
   const { formatUsage } = await import('@cchub/daemon/dist/usage.js' as any).catch(() => ({ formatUsage: null as any }));
   const u = await d.api('GET', '/api/usage?fresh=1');

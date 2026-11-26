@@ -17,6 +17,7 @@ import { describeTool, needsUser, TRUST_MSG, type PermissionDecision } from './m
 import { keyOf, splitKey, type Fleet, type FSession, type NodeApi, type ProjectInfo } from './nodes.js';
 import { chunkMarkdown, mdToTelegramHtml } from './tgformat.js';
 import { formatAlert, formatUsage, usageAlerts, type PlanUsage } from './usage.js';
+import { MirrorCoalescer, peerLine, type PeerInfo } from './bridge.js';
 import { limiter, rewriteReply, worthRewriting } from './friendly.js';
 import { MAX_CAPTION, planDelivery, type DeliveryResult, type OutFile, type OutKind, type OutMessage } from './outbox.js';
 
@@ -28,6 +29,10 @@ interface TgState {
   friendly?: boolean;
   /** Session keys whose replies are posted as written. */
   plain?: string[];
+  /** Mirror messages between sessions into topics (default on); false = everywhere off. */
+  peers?: boolean;
+  /** Session keys whose topic does not get the mirror. */
+  quiet?: string[];
   /** Session key -> lostAt already reported, so a kill is announced once (also across restarts). */
   lost?: Record<string, string>;
 }
@@ -92,6 +97,9 @@ export const BOT_COMMANDS = [
   { command: 'keys', description: 'Send keys: /keys Down Enter' },
   { command: 'get', description: 'Send me a file: /get <path> [doc]' },
   { command: 'friendly', description: 'Easy-to-read replies on/off (here or everywhere)' },
+  { command: 'peers', description: 'Sessions of this project; /peers on|off = show their chat' },
+  { command: 'unmute', description: 'Resume session-to-session nudges: /unmute <id>' },
+  { command: 'mute', description: 'Stop session-to-session nudges: /mute <id> [minutes]' },
   { command: 'trust', description: 'Answer Yes to "trust this folder"' },
   { command: 'resume', description: 'Restart an exited session' },
   { command: 'kill', description: 'End this session' },
@@ -118,6 +126,9 @@ In a session topic:
   /screen [lines] — current terminal screen
   /esc — interrupt (Esc)     /keys <k…> — raw keys (e.g. /keys Down Enter)
   /trust — answer Yes to "trust this folder"
+  /peers [on|off] — sessions of this project; show or hide their messages to each other
+  /mute <id> [minutes] — stop nudges between sessions (0 = unmute)
+  /unmute <id> — resume them, also after the loop guard paused a pair
   /get <path> [doc] — send me a file from the session (photo/video inline; doc = as a file)
 In General:
   /adopt — Claude sessions running in normal terminals; take one over so it runs here (and in tmux)
@@ -125,6 +136,12 @@ In General:
 Setup:
   /whoami — your Telegram user id
   /bind — use this forum group for session topics`;
+
+/** /peers listing. `self` marks the session of the topic it is typed in. */
+export function peersText(list: PeerInfo[], self?: string): string {
+  if (!list.length) return 'No sessions here yet.';
+  return list.map((p) => `${p.id ? ICON[p.status ?? 'idle'] : '🔌'} ${p.name}${p.id === self ? ' (this one)' : ''}${p.title ? ` · ${p.title}` : ''}${p.label && p.label !== p.title ? ` — ${p.label}` : ''}${p.muted ? ' 🔇' : ''}${p.id && !p.alive ? ' (bridge not started)' : ''}`).join('\n');
+}
 
 /** Download a Telegram file (over IPv4) into memory; the session's machine stores it. */
 async function downloadFile(bot: Bot, token: string, fileId: string, name?: string): Promise<{ name: string; data: Buffer }> {
@@ -300,6 +317,38 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
     const next = (replyChain.get(key) ?? Promise.resolve()).then(() => postReply(s, text)).catch((e) => log('telegram reply:', e.message));
     replyChain.set(key, next);
     void next.then(() => { if (replyChain.get(key) === next) replyChain.delete(key); });
+  });
+
+  // ---------- messages between sessions (agent-bridge): one silent line in the topic of each side ----------
+  const mirror = new MirrorCoalescer();
+  let mirrorBlockedUntil = 0;
+  /** Lowest priority: no retry. On a 429 mirror posts stop for the time Telegram asks, so replies and permission prompts get the budget. */
+  async function mirrorPost(key: string, text: string) {
+    const chat = chatId();
+    const thread = state.topics[key];
+    if (!chat || !thread || Date.now() < mirrorBlockedUntil) return;
+    try { await bot.api.sendMessage(chat, text, { message_thread_id: thread, disable_notification: true } as any); }
+    catch (e: any) {
+      if (e.error_code === 429) mirrorBlockedUntil = Date.now() + (e.parameters?.retry_after ?? 30) * 1000;
+      log('telegram mirror dropped:', e.description ?? e.message);
+    }
+  }
+  const mirrorTimer = setInterval(() => { for (const [key, text] of mirror.due()) void mirrorPost(key, text); }, 5000);
+  mirrorTimer.unref();
+  fleet.on('peer-message', (machine, m) => {
+    if (m.notice) { // loop guard: always shown, with sound
+      for (const id of new Set([m.fromId, ...m.toIds])) { const s = id && fleet.find(`${machine}:${id}`); if (s) void sendToSession(s, m.notice); }
+      return;
+    }
+    if (state.peers === false) return;
+    const line = peerLine(m);
+    // the recipients' topics, plus one line in the sender's
+    for (const id of new Set([m.fromId, ...m.toIds])) {
+      const key = id && `${machine}:${id}`;
+      if (!key || state.quiet?.includes(key) || !fleet.find(key)) continue;
+      const out = mirror.add(key, line);
+      if (out) void mirrorPost(key, out);
+    }
   });
 
   // ---------- friendly replies: a small Claude rewrites long replies for the phone ----------
@@ -681,6 +730,44 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
     return ctx.reply(on ? '✨ Long replies are rewritten to be easy to read in every topic (/friendly off inside a topic to skip it).' : '📝 Replies are posted exactly as Claude wrote them, everywhere.');
   });
 
+  cmd('peers', async (ctx) => {
+    const arg = String(ctx.match ?? '').trim().toLowerCase();
+    const s = inSession(ctx);
+    if (arg === 'on' || arg === 'off') {
+      const on = arg === 'on';
+      if (s) {
+        const key = keyOf(s);
+        state.quiet = (state.quiet ?? []).filter((k) => k !== key);
+        if (!on) state.quiet.push(key);
+        else if (state.peers === false) return ctx.reply('Session-to-session messages are hidden everywhere; turn them on with /peers on in General.');
+      } else state.peers = on;
+      saveState(state);
+      return ctx.reply(on ? `↔️ Messages between sessions are shown ${s ? 'in this topic' : 'in every topic'}.` : `🔕 Messages between sessions are hidden ${s ? 'in this topic' : 'everywhere'} (they still reach the sessions).`);
+    }
+    if (s) return needSession(ctx, async (s2, n) => ctx.reply(`👥 ${s2.project}\n${peersText(await n.peers(s2.project), s2.id)}`));
+    const out: string[] = [];
+    for (const n of nodes().filter((x) => x.online)) {
+      try { const l = await n.peers(); if (l.length) out.push(`${multi() ? `[${n.machine}] ` : ''}${peersText(l)}`); } catch (e: any) { out.push(`❌ ${n.machine}: ${e.message}`); }
+    }
+    return ctx.reply(out.join('\n\n') || 'No running sessions.');
+  });
+
+  cmd('mute', async (ctx) => {
+    const args = String(ctx.match ?? '').trim().split(/\s+/).filter(Boolean);
+    const here = inSession(ctx);
+    let s = args[0] && !(here && args.length === 1 && /^\d{1,4}$/.test(args[0])) ? fleet.find(args[0].includes(':') ? args[0] : `${fleet.localMachine}:${args[0]}`) ?? (args[0].length >= 4 ? fleet.all().find((x) => x.id.startsWith(args[0])) : undefined) : undefined;
+    if (s) args.shift(); else s = here;
+    if (!s) return ctx.reply('Usage: /mute <session id> [minutes]  (0 = unmute; inside a topic the id is optional)');
+    const minutes = args[0] === undefined ? 30 : Number(args[0]);
+    if (!(minutes >= 0)) return ctx.reply('Usage: /mute <session id> [minutes]');
+    try {
+      await nodeOf(s).mute(s.id, minutes);
+      return ctx.reply(minutes > 0 ? `🔇 ${s.id} is not nudged about messages from other sessions for ${minutes} min (they wait in its inbox).` : `🔔 ${s.id} gets nudges again.`);
+    } catch (e: any) { return ctx.reply(`❌ ${e.message}`); }
+  });
+
+  cmd('unmute', (ctx) => { (ctx as any).match = `${String(ctx.match ?? '').trim()} 0`.trim(); return handlers.get('mute')!(ctx as any); });
+
   cmd('usage', async (ctx) => {
     const list = nodes().filter((n) => n.online);
     const results = await Promise.all(list.map(async (n): Promise<PlanUsage> => {
@@ -741,6 +828,7 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
       kb.text('🖥 Screen', 'm:screen').text('ℹ️ Status', 'm:status').row()
         .text('⎋ Esc', 'm:esc').text('✅ Trust folder', 'm:trust').row()
         .text('📎 Get file', 'm:get').text('⌨ Keys', 'm:keys').row()
+        .text('👥 Peers', 'm:peers').text('🔇 Mute 30m', 'm:mute').row()
         .text('↵ Enter', 'k:Enter').text('↑', 'k:Up').text('↓', 'k:Down').text('1', 'k:1').text('2', 'k:2').text('3', 'k:3').row()
         .text('▶️ Resume', 'm:resume').text('🛑 Kill', 'm:killask').row()
         .text(friendlyOn(s) ? '📝 Plain replies' : '✨ Easy replies', 'm:friendly')

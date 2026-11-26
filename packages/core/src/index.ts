@@ -8,6 +8,7 @@ export * from './templateConverter.js';
 export * from './migrator.js';
 export * from './config.js';
 export * from './sessions.js';
+export * from './bridge.js';
 export * from './net.js';
 export { run } from './exec.js';
 export * as claudeCli from './claudeCli.js';

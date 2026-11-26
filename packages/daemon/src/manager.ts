@@ -3,6 +3,7 @@ import {
   Tmux, launchSession, loadSessions, saveSessions, removeWorktree, findProject, externalSessions, stopProcess, projectForDir, isDir, conversationCwd,
   type HubConfig, type Session, type NewSessionOptions, type ExternalSession,
 } from '@cchub/core';
+import { BridgeWatcher, type PeerInfo, type PeerMessage } from './bridge.js';
 import { prepareFiles, type DeliveryResult, type OutMessage } from './outbox.js';
 
 export interface PermissionRequest {
@@ -48,6 +49,8 @@ export interface ManagerEvents {
   /** Claude finished a turn; text is its last reply. */
   reply: [Session, string];
   notification: [Session, { type?: string; message: string }];
+  /** A session wrote to another one (or to all) through agent-bridge. */
+  'peer-message': [PeerMessage];
 }
 
 export class SessionManager extends EventEmitter<ManagerEvents> {
@@ -55,13 +58,29 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
   private sessions = new Map<string, Session>();
   permissionHandler?: PermissionHandler;
   deliverHandler?: DeliverHandler;
+  /** Mailbox watcher for agent-bridge mail between sessions; runs after startBridge(). */
+  readonly bridge: BridgeWatcher;
 
   constructor(readonly cfg: HubConfig) {
     super();
     this.tmux = new Tmux(cfg.tmuxSocket);
     for (const s of loadSessions()) this.sessions.set(s.id, s);
+    this.bridge = new BridgeWatcher({ list: () => this.list(), send: (s, text) => this.tmux.sendText(s.target, text) });
+    this.bridge.on('peer-message', (m) => this.emit('peer-message', m));
+    // watchers follow the live sessions: started with the first, stopped after the last
+    this.on('session', () => this.bridge.sync());
+    this.on('removed', () => this.bridge.sync());
     this.reconcile();
   }
+
+  startBridge(): void { this.bridge.start(); }
+  stopBridge(): void { this.bridge.stop(); }
+
+  /** Peers (sessions of this machine and other agent-bridge peers) of a project, or of all projects. */
+  peers(project?: string): PeerInfo[] { return this.bridge.peers(project); }
+
+  /** Stop nudging a session about new peer messages for `minutes` (0 = unmute). */
+  mute(id: string, minutes: number): { id: string; until?: string } { return this.bridge.mute(this.get(id).id, minutes); }
 
   list(): Session[] {
     return [...this.sessions.values()].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
