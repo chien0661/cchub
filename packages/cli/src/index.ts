@@ -280,8 +280,16 @@ ss.command('new <project>').description('Start Claude in a new tmux window for t
   .option('-m, --message <text>', 'first prompt to send once Claude is ready')
   .option('--mode <mode>', 'Claude permission mode (default, acceptEdits, plan, auto, bypassPermissions)')
   .option('--model <model>', 'Claude model')
+  .option('-M, --machine <machine>', 'start it on another machine of the fleet (run on the hub)')
   .action(act(async (project: string, o: any) => {
     const claudeArgs = [...(o.mode ? ['--permission-mode', o.mode] : []), ...(o.model ? ['--model', o.model] : [])];
+    if (o.machine) {
+      const r = await d.api<hub.Session & { warning?: string }>('POST', `/api/fleet/${encodeURIComponent(o.machine)}/sessions`, { project, worktree: o.worktree, title: o.title, claudeArgs });
+      printSession(r);
+      if (r.warning) console.log(c.warn(r.warning));
+      console.log(c.dim(`  on ${o.machine}; its Telegram topic opens shortly`));
+      return;
+    }
     const s = await d.api<hub.Session & { warning?: string }>('POST', '/api/sessions', { project, worktree: o.worktree, title: o.title, claudeArgs });
     printSession(s);
     if (s.warning) console.log(c.warn(s.warning));
@@ -554,6 +562,11 @@ hb.command('remove-machine <name>').description('Revoke a machine').action(act(a
   console.log(`removed ${name}`);
   await restartIfRunning();
 }));
+hb.command('projects <machine>').description('Projects registered on a machine of the fleet').action(act(async (machine: string) => {
+  const list = await d.api<{ name: string; plugins?: string[] }[]>('GET', `/api/fleet/${encodeURIComponent(machine)}/projects`);
+  if (!list.length) return console.log(c.dim(`no projects on ${machine} (there: cchub project add <dir>)`));
+  for (const p of list) console.log(`${p.name.padEnd(24)} ${c.dim((p.plugins ?? []).join(','))}`);
+}));
 hb.command('machines').alias('ls').description('Machines and whether they are connected').action(act(async () => {
   const cfg = hub.loadConfig();
   let live: any;
@@ -565,6 +578,12 @@ hb.command('machines').alias('ls').description('Machines and whether they are co
     const st = m.local ? c.ok('hub') : m.online ? c.ok('online') : live ? c.warn('offline') : c.dim('?');
     console.log(`${m.machine.padEnd(24)} ${st.padEnd(16)} ${m.sessions ?? ''}${m.sessions !== undefined ? ' session(s)' : ''}${m.address ? c.dim(' ' + m.address) : ''}${!m.online && m.lastSeen ? c.dim(' last seen ' + m.lastSeen) : ''}`);
   }
+}));
+
+program.command('res').alias('resources').description('CPU, RAM, swap and disk use of every machine').action(act(async () => {
+  const list = await d.api<any[]>('GET', '/api/resources');
+  const { formatResources } = await import('@cchub/daemon/dist/resources.js' as any);
+  console.log(list.map(formatResources).join('\n\n'));
 }));
 
 const nd = program.command('node').description('Connect this machine to a hub (the hub runs Telegram)');
