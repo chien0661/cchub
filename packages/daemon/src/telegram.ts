@@ -18,6 +18,7 @@ import { keyOf, splitKey, type Fleet, type FSession, type NodeApi, type ProjectI
 import { chunkMarkdown, mdToTelegramHtml } from './tgformat.js';
 import { formatAlert, formatUsage, usageAlerts, type PlanUsage } from './usage.js';
 import { formatResources, type Resources } from './resources.js';
+import { reloadBlocker, reloadSession } from './reload.js';
 import { MirrorCoalescer, peerLine, type BoardInfo, type PeerInfo } from './bridge.js';
 import { limiter, rewriteReply, worthRewriting } from './friendly.js';
 import { MAX_CAPTION, planDelivery, type DeliveryResult, type OutFile, type OutKind, type OutMessage } from './outbox.js';
@@ -108,6 +109,7 @@ export const BOT_COMMANDS = [
   { command: 'mute', description: 'Stop session-to-session nudges: /mute <id> [minutes]' },
   { command: 'trust', description: 'Answer Yes to "trust this folder"' },
   { command: 'resume', description: 'Restart an exited session' },
+  { command: 'reload', description: 'Restart Claude on the same conversation (reload skills/plugins/MCP)' },
   { command: 'kill', description: 'End this session' },
   { command: 'projects', description: 'Registered projects' },
   { command: 'machines', description: 'Connected machines' },
@@ -142,6 +144,7 @@ In a session topic:
 In General:
   /adopt — Claude sessions running in normal terminals; take one over so it runs here (and in tmux)
   /resume — restart an exited session   /kill — end it
+  /reload — Claude quits and resumes the same conversation, loading skills/plugins/MCP again (when idle)
 Setup:
   /whoami — your Telegram user id
   /bind — use this forum group for session topics`;
@@ -913,6 +916,13 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
   }));
   cmd('trust', (ctx) => needSession(ctx, async (s, n) => { await n.trust(s.id); return ctx.reply('✅ Trusted'); }));
   cmd('resume', (ctx) => needSession(ctx, (s, n) => n.resume(s.id)));
+  cmd('reload', (ctx) => needSession(ctx, async (s, n) => {
+    const why = s.status === 'exited' ? undefined : reloadBlocker(s);
+    if (why) return ctx.reply(`⏳ ${why}.`);
+    await ctx.reply(`🔄 Reloading ${s.id}: Claude quits and continues the same conversation with skills, plugins and MCP loaded again…`);
+    await reloadSession({ get: (id) => n.sessions().find((x) => x.id === id), send: (id, t) => n.send(id, t), resume: (id) => n.resume(id) }, s.id);
+    return ctx.reply(`✅ ${s.id} restarted on the same conversation. It is starting; type when it is idle (/status).`);
+  }));
   cmd('kill', (ctx) => needSession(ctx, (s, n) => n.kill(s.id)));
   cmd('status', (ctx) => needSession(ctx, (s) => ctx.reply(`${ICON[s.status]} ${s.status}${s.waitingFor ? ` — ${s.waitingFor}` : ''}\n${s.machine}: ${s.cwd}`)));
 
@@ -932,7 +942,7 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
         .text('👥 Peers', 'm:peers').text('📌 Board', 'm:board').row()
         .text('🔇 Mute 30m', 'm:mute').text('🗜 Compact', 'm:compact').row()
         .text('↵ Enter', 'k:Enter').text('↑', 'k:Up').text('↓', 'k:Down').text('1', 'k:1').text('2', 'k:2').text('3', 'k:3').row()
-        .text('▶️ Resume', 'm:resume').text('🛑 Kill', 'm:killask').row()
+        .text('▶️ Resume', 'm:resume').text('🔄 Reload', 'm:reload').text('🛑 Kill', 'm:killask').row()
         .text(friendlyOn(s) ? '📝 Plain replies' : '✨ Easy replies', 'm:friendly')
         .text('📊 Usage', 'm:usage').row().text('📋 All sessions', 'm:sessions').text('💻 Resources', 'm:res');
       return { text: `${ICON[s.status]} ${s.project} · ${s.title} (${s.id}${label(s) ? ` on ${s.machine}` : ''}) — ${s.status}${s.waitingFor ? `\n⚠ ${s.waitingFor}` : ''}\nType normally to talk to Claude.`, kb };

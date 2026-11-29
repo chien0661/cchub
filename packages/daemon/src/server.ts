@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import { listProjects, projectStatus, type HubConfig } from '@cchub/core';
 import { HttpError, type SessionManager } from './manager.js';
 import { planUsage } from './usage.js';
+import { reloadSession } from './reload.js';
 
 type Handler = (req: http.IncomingMessage, body: any, params: Record<string, string>, url: URL) => Promise<unknown> | unknown;
 interface Route { method: string; re: RegExp; keys: string[]; handler: Handler }
@@ -70,6 +71,11 @@ export function createServer(cfg: HubConfig, mgr: SessionManager, extra: Route[]
     }),
     route('POST', '/api/adopt', (_r, b) => mgr.adopt(b.ref ? String(b.ref) : undefined, { kill: !!b.kill, force: !!b.force, cwd: b.cwd, title: b.title, project: b.project, whenIdle: !!b.whenIdle })),
     route('GET', '/api/sessions/:id', (_r, _b, p) => mgr.get(p.id)),
+    route('POST', '/api/sessions/:id/reload', async (_r, _b, p) => {
+      try { await reloadSession({ get: (id) => mgr.list().find((x) => x.id === id), send: (id, t) => mgr.send(id, t).then(() => {}), resume: async (id) => mgr.resume(id) }, mgr.get(p.id).id); }
+      catch (e: any) { throw e instanceof HttpError ? e : new HttpError(409, e.message); }
+      return mgr.get(p.id);
+    }),
     route('GET', '/api/sessions/:id/screen', (_r, _b, p, u) => ({ text: mgr.screen(p.id, Number(u.searchParams.get('lines') ?? 60)) })),
     route('POST', '/api/sessions/:id/send', (_r, b, p) => {
       if (typeof b.text !== 'string' || !b.text) throw new HttpError(400, 'text is required');
