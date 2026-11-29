@@ -296,6 +296,7 @@ Other Claude sessions of this project may run at the same time (agent-bridge MCP
 - Before large or shared work call list_peers; if someone overlaps, agree who does what with send_message before editing.
 - Before editing shared files call claim_files on them. Claim shared runtime things as resource:<name> (resource:db, resource:port:5180, resource:preview). Call release_files when done. A warning that a file is claimed by another session means: coordinate with send_message first.
 - Peers marked (remote: <machine>) run on another machine: messages reach them, but claims are not shared across machines (different checkouts).
+- To hand work to a peer, especially one on another machine (e.g. plan here, implement on a stronger machine), send the files with send_message(attach=[paths]), e.g. attach=["docs/tasks/TASK-005"]. Received files are in .agent-bridge/inbox/<message id>/ (same relative paths); copy what you need into your checkout.
 - Answer a message with send_message(reply_to=<its id>) so the thread's turn limit applies. Keep messages short; name files by path. Never reply to plain acknowledgements (ok, thanks, done): silence ends the thread.
 - A typed line "[agent-bridge] … call read_inbox" means: call read_inbox and act on it.`;
 }

@@ -2,7 +2,7 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
-  Tmux, bridgeName, releaseClaims, sessionRoot, launchSession, loadSessions, saveSessions, removeWorktree, findProject, externalSessions, duplicateProcesses, gitCheckout, stopProcess, projectForDir, isDir, conversationCwd, ttyOf, appendMailbox, recentMailboxIds, writeRemotePeers, type BridgeMessage, type RemotePeer,
+  Tmux, bridgeName, releaseClaims, sessionRoot, launchSession, loadSessions, saveSessions, removeWorktree, findProject, externalSessions, duplicateProcesses, gitCheckout, stopProcess, projectForDir, isDir, conversationCwd, ttyOf, appendMailbox, recentMailboxIds, readAttachments, writeAttachments, writeRemotePeers, type BridgeMessage, type RemotePeer,
   type HubConfig, type Session, type NewSessionOptions, type ExternalSession,
 } from '@cchub/core';
 import { BridgeWatcher, type BoardInfo, type BridgeOptions, type ClaimEvent, type PeerInfo, type PeerMessage, type RelayEvent } from './bridge.js';
@@ -102,8 +102,12 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
     this.bridge.on('peer-message', (m) => this.emit('peer-message', m));
     this.bridge.on('claim-event', (e) => this.emit('claim-event', e));
     this.bridge.on('relay', (e) => { // an oversized body is refused here, before it travels node -> hub -> node
-      if (e.msg.body.length > MAX_RELAY_BODY) this.relayFailed(e.project, e.msg, `message too long to relay (${Math.round(e.msg.body.length / 1024)} KB, max ${MAX_RELAY_BODY / 1024} KB)`);
-      else this.emit('relay', e);
+      if (e.msg.body.length > MAX_RELAY_BODY) return this.relayFailed(e.project, e.msg, `message too long to relay (${Math.round(e.msg.body.length / 1024)} KB, max ${MAX_RELAY_BODY / 1024} KB)`);
+      if (e.msg.attach?.length) { // the bytes travel with the line: agent-bridge already copied them into the inbox
+        try { e = { ...e, msg: { ...e.msg, payload: readAttachments(e.dir, e.msg.id) } }; }
+        catch (err: any) { return this.relayFailed(e.project, e.msg, `attachments not sent: ${err.message}`); }
+      }
+      this.emit('relay', e);
     });
     // watchers follow the live sessions: started with the first, stopped after the last
     this.on('session', () => { this.bridge.sync(); this.writeRemotePeerFiles(); });
@@ -146,7 +150,10 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
       seen.add(m.id);
       if (seen.size > MAX_SEEN) seen.delete(seen.values().next().value!);
       const { id, ts, from, to, type, task, thread, files, reply_to, body } = m;
-      appendMailbox(root, { id, ts: clip(ts, 40) ?? new Date().toISOString(), from, to, type: clip(type, 40), task: clip(task), thread: clip(thread), files: Array.isArray(files) ? files.map((f) => String(f).slice(0, 300)).slice(0, 50) : undefined, reply_to: clip(reply_to, 64), body, origin });
+      // attachments first: when the nudge arrives, the files are already there
+      const attach = Array.isArray(m.attach) && m.payload ? m.attach.map((f) => String(f).slice(0, 300)).slice(0, 50) : undefined;
+      if (attach) writeAttachments(root, id, m.payload!);
+      appendMailbox(root, { id, ts: clip(ts, 40) ?? new Date().toISOString(), from, to, type: clip(type, 40), task: clip(task), thread: clip(thread), files: Array.isArray(files) ? files.map((f) => String(f).slice(0, 300)).slice(0, 50) : undefined, attach, reply_to: clip(reply_to, 64), body, origin });
       n++;
     }
     return n;

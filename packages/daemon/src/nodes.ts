@@ -155,7 +155,7 @@ export class RemoteNode implements NodeApi {
   board(project?: string) { return this.call<BoardInfo>('board', [project]); }
   mute(id: string, minutes: number) { return this.call<{ id: string; until?: string }>('mute', [id, minutes]); }
   stopDuplicate(pid: number, id?: string) { return this.call<{ pid: number; id: string }>('stopDuplicate', [pid, id], 30_000); }
-  relayIn(project: string, msg: BridgeMessage, origin: string) { return this.call<number>('relayIn', [project, msg, origin]); }
+  relayIn(project: string, msg: BridgeMessage, origin: string) { return this.call<number>('relayIn', [project, msg, origin], msg.payload ? 5 * 60_000 : undefined); }
   async relayFailed(project: string, msg: BridgeMessage, reason: string) { await this.call('relayFailed', [project, msg, reason]); }
   async setRemotePeers(peers: (RemotePeer & { project: string })[]) { await this.call('setRemotePeers', [peers]); }
 }
@@ -231,7 +231,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
       if (!rcpt.length) continue;
       if (!n.online) { this.relayFailed(from, project, msg, `machine ${n.machine} is offline`); continue; }
       n.relayIn(project, msg, from).then((count) => {
-        if (count) this.emit('peer-message', n.machine, { from: String(msg.from), to: String(msg.to), body: oneLine(msg.body, 300), project, toIds: rcpt.map((s) => s.id) });
+        const clip = msg.attach?.length ? ` 📎 ${msg.attach.length} file/folder(s)` : '';
+        if (count) this.emit('peer-message', n.machine, { from: String(msg.from), to: String(msg.to), body: oneLine(msg.body, 300) + clip, project, toIds: rcpt.map((s) => s.id) });
       }).catch((e) => this.relayFailed(from, project, msg, `${n.machine}: ${e.message}`));
     }
   }
@@ -241,7 +242,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
     console.log(new Date().toISOString(), `relay ${msg.id} from ${from} not delivered: ${reason}`);
     const origin = this.nodes.get(from);
     if (!origin?.online) return;
-    origin.relayFailed(project, msg, reason).catch((e) => console.log(new Date().toISOString(), `relay failure notice to ${from} failed: ${e.message}`));
+    origin.relayFailed(project, { ...msg, payload: undefined }, reason).catch((e) => console.log(new Date().toISOString(), `relay failure notice to ${from} failed: ${e.message}`));
   }
 
   add<T extends NodeApi>(n: T): T { this.nodes.set(n.machine, n); return n; }

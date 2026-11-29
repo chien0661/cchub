@@ -1,6 +1,6 @@
 # Task Tracking Dashboard
 
-**Last Updated**: 2026-11-26 13:29:09 (auto-generated)
+**Last Updated**: 2026-11-30 01:45:39 (auto-generated)
 
 > **⚠️ Note**: This file is auto-generated. Do not edit manually.
 > To update task status, use: `/task-status TASK-ID STATUS`
@@ -12,16 +12,16 @@
 
 | Metric | Count |
 |--------|-------|
-| **Total Tasks** | 1 |
-| **DONE** | 1 |
+| **Total Tasks** | 2 |
+| **DONE** | 2 |
 
 ### By Priority
 
-- **High**: 1 tasks
+- **High**: 2 tasks
 
 ### By Agent
 
-- **Unassigned**: 1 tasks (TASK-001)
+- **Unassigned**: 2 tasks (TASK-001, TASK-002)
 
 ---
 
@@ -35,6 +35,9 @@
 
 - **[TASK-001](tasks/TASK-001/task.md)** - Sessions in the hub talk to each other and split work
   - **Completed**: 2026-11-26
+
+- **[TASK-002](tasks/TASK-002/task.md)** - Sessions on different machines exchange files
+  - **Completed**: 2026-11-30
 
 
 ---
