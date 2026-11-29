@@ -16,7 +16,72 @@ export const bridgeServerFile = () => path.join(paths.mcpServers, 'agent-bridge-
 export const bridgeClaimsModule = () => process.env.CCHUB_BRIDGE_CLAIMS || path.join(path.dirname(bridgeServerFile()), 'claims.mjs');
 
 /** One line of messages.jsonl. `to` is a peer name, "all" or "*". */
-export interface BridgeMessage { id: string; ts: string; from: string; to: string; type?: string; body: string; thread?: string; reply_to?: string; files?: string[]; task?: string; /** Machine the line came from (set by the fleet relay; such lines are never forwarded again). */ origin?: string }
+export interface BridgeMessage { id: string; ts: string; from: string; to: string; type?: string; body: string; thread?: string; reply_to?: string; files?: string[]; /** Files/folders sent with the message: copies are in .agent-bridge/inbox/<id>/ (agent-bridge 1.3). */ attach?: string[]; /** Attachment bytes while the fleet relays the line (never written to the mailbox). */ payload?: Attachment[]; task?: string; /** Machine the line came from (set by the fleet relay; such lines are never forwarded again). */ origin?: string }
+
+export interface Attachment { path: string; /** base64 */ data: string }
+
+export const MAX_ATTACH_BYTES = 50 * 1024 * 1024;
+export const MAX_ATTACH_FILES = 500;
+export function inboxDir(root: string, id: string): string {
+  if (!/^[\w-]{1,64}$/.test(String(id))) throw new Error('bad message id for attachments');
+  return path.join(bridgeDir(root), 'inbox', id);
+}
+
+/** A relative path that stays inside its folder (no "..", not absolute, no empty or NUL parts). */
+export function safeRelPath(p: string): boolean {
+  if (typeof p !== 'string' || !p || p.length > 500 || p.includes('\0') || p.includes('\\') || path.isAbsolute(p)) return false;
+  return p.split('/').every((part) => part && part !== '.' && part !== '..');
+}
+
+/** The snapshot agent-bridge made for message `id`, as relayable attachments. Throws over the limits or when it is missing. */
+export function readAttachments(root: string, id: string): Attachment[] {
+  const base = inboxDir(root, id);
+  if (!fs.existsSync(base)) throw new Error('attachments are missing (inbox folder gone)');
+  const out: Attachment[] = [];
+  let bytes = 0;
+  const walk = (rel: string) => {
+    const abs = rel ? path.join(base, rel) : base;
+    const st = fs.lstatSync(abs);
+    if (st.isDirectory()) { for (const n of fs.readdirSync(abs).sort()) walk(rel ? `${rel}/${n}` : n); return; }
+    if (!st.isFile()) return;
+    bytes += st.size;
+    if (bytes > MAX_ATTACH_BYTES || out.length >= MAX_ATTACH_FILES) throw new Error(`attachments over ${MAX_ATTACH_BYTES >> 20} MB / ${MAX_ATTACH_FILES} files`);
+    out.push({ path: rel, data: fs.readFileSync(abs).toString('base64') });
+  };
+  walk('');
+  return out;
+}
+
+/** Write relayed attachments of message `id` into this checkout's inbox. Refuses unsafe paths and oversized payloads. */
+export function writeAttachments(root: string, id: string, files: Attachment[]): number {
+  if (!Array.isArray(files) || files.length > MAX_ATTACH_FILES) throw new Error('bad attachments');
+  let bytes = 0;
+  for (const f of files) {
+    if (!f || !safeRelPath(f.path) || typeof f.data !== 'string') throw new Error(`bad attachment path ${String(f?.path).slice(0, 80)}`);
+    bytes += Math.floor(f.data.length * 3 / 4);
+  }
+  if (bytes > MAX_ATTACH_BYTES + 4096) throw new Error('attachments too large');
+  const base = inboxDir(root, id);
+  for (const f of files) {
+    const to = path.join(base, f.path);
+    fs.mkdirSync(path.dirname(to), { recursive: true });
+    fs.writeFileSync(to, Buffer.from(f.data, 'base64'));
+  }
+  return files.length;
+}
+
+/** Remove inbox folders older than `days`; returns how many. */
+export function pruneInbox(root: string, days = 14, now = Date.now()): number {
+  const dir = path.join(bridgeDir(root), 'inbox');
+  let n = 0;
+  let names: string[] = [];
+  try { names = fs.readdirSync(dir); } catch { return 0; }
+  for (const name of names) {
+    const p = path.join(dir, name);
+    try { if (now - fs.statSync(p).mtimeMs > days * 86_400_000) { fs.rmSync(p, { recursive: true, force: true }); n++; } } catch { /* raced */ }
+  }
+  return n;
+}
 
 /** Peer name agent-bridge derives from AGENT_NAME=claude + AGENT_TAG=<session id>. */
 export const bridgeName = (sessionId: string) => `claude-${sessionId}`.toLowerCase();

@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { hashToken, loadConfig, saveSessions, type Session } from '@cchub/core';
+import { hashToken, loadConfig, safeRelPath, saveSessions, type Session } from '@cchub/core';
 import { SessionManager } from './manager.js';
 import { Fleet } from './nodes.js';
 import { startHub } from './hub.js';
@@ -250,6 +250,43 @@ describe('fleet relay between a hub and a node', () => {
     } finally { h.close(); }
   });
 
+  it('carries attachments node -> hub into the recipient inbox before the line, and refuses unsafe or missing ones', async () => {
+    const h = await harness();
+    try {
+      // what agent-bridge 1.3 does on send: snapshot into the shared inbox, then append the line with attach
+      const snap = path.join(h.rootB, '.agent-bridge', 'inbox', 'f1', 'docs', 'plan');
+      fs.mkdirSync(snap, { recursive: true });
+      fs.writeFileSync(path.join(snap, 'plan.md'), '# plan\nstep 1');
+      fs.writeFileSync(path.join(snap, 'img.bin'), Buffer.from([0, 1, 2, 255]));
+      h.post(h.rootB, 'f1', 'claude-bb22', 'claude-aa11', { attach: ['docs/plan'] });
+      await until(() => h.lines(h.rootA).some((l) => l.id === 'f1') && h.nudges.some(([id]) => id === 'aa11'));
+      const got = path.join(h.rootA, '.agent-bridge', 'inbox', 'f1', 'docs', 'plan');
+      expect(fs.readFileSync(path.join(got, 'plan.md'), 'utf8')).toBe('# plan\nstep 1');
+      expect([...fs.readFileSync(path.join(got, 'img.bin'))]).toEqual([0, 1, 2, 255]);
+      const line = h.lines(h.rootA).find((l) => l.id === 'f1');
+      expect(line).toMatchObject({ attach: ['docs/plan'], origin: 'win' });
+      expect(line.payload).toBeUndefined(); // the bytes never land in the mailbox
+      await wait(200);
+      expect(h.topics.length).toBeGreaterThan(0);
+
+      // a line whose snapshot is gone: the sender hears about it, nothing travels
+      const events = (root: string) => { try { return fs.readFileSync(path.join(root, '.agent-bridge', 'events.jsonl'), 'utf8'); } catch { return ''; } };
+      h.post(h.rootB, 'f2', 'claude-bb22', 'claude-aa11', { attach: ['nope'] });
+      await until(() => /attachments not sent/.test(events(h.rootB)));
+      expect(h.lines(h.rootA).some((l) => l.id === 'f2')).toBe(false);
+
+      // forged payload paths are refused before anything is written
+      const bad = { id: 'f3', ts: '', from: 'claude-aa11', to: 'claude-bb22', body: 'x', attach: ['a'], payload: [{ path: '../../evil', data: 'eA==' }] };
+      expect(() => h.nodeMgr.relayIn('p', bad as any, 'linux')).toThrow(/bad attachment/);
+      expect(fs.existsSync(path.join(h.rootB, '.agent-bridge', 'evil'))).toBe(false);
+      const dots = { ...bad, id: '..', payload: [{ path: 'messages.jsonl', data: 'eA==' }] };
+      expect(() => h.nodeMgr.relayIn('p', dots as any, 'linux')).toThrow(/bad message id/);
+      expect(h.lines(h.rootB).length).toBeGreaterThan(0); // mailbox untouched
+      for (const p of ['/etc/x', 'a/../../b', 'a\\b', '']) expect(safeRelPath(p)).toBe(false);
+      expect(safeRelPath('docs/tasks/TASK-1/plan.md')).toBe(true);
+    } finally { h.close(); }
+  });
+
   it('writes each id once (also across a restart) and ignores forged or bad messages', async () => {
     const h = await harness();
     try {
@@ -326,8 +363,8 @@ class Srv {
   private buf = '';
   private waiters = new Map<number, (m: any) => void>();
   private n = 0;
-  constructor(tag: string, dir: string) {
-    this.proc = spawn(process.execPath, [SERVER], { env: { ...process.env, AGENT_NAME: 'claude', AGENT_TAG: tag, AGENT_BRIDGE_DIR: dir } });
+  constructor(tag: string, dir: string, root?: string) {
+    this.proc = spawn(process.execPath, [SERVER], { cwd: root, env: { ...process.env, AGENT_NAME: 'claude', AGENT_TAG: tag, AGENT_BRIDGE_DIR: dir, ...(root ? { AGENT_BRIDGE_ROOT: root } : {}) } });
     this.proc.stdout.on('data', (d) => { this.buf += d; for (let i; (i = this.buf.indexOf('\n')) >= 0;) { const l = this.buf.slice(0, i); this.buf = this.buf.slice(i + 1); try { const m = JSON.parse(l); this.waiters.get(m.id)?.(m); } catch { /* noise */ } } });
   }
   rpc(method: string, params: any = {}): Promise<any> { const id = ++this.n; return new Promise((res) => { this.waiters.set(id, res); this.proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n'); }); }
@@ -335,13 +372,13 @@ class Srv {
   close() { this.proc.kill('SIGKILL'); }
 }
 
-describe.skipIf(!have)('agent-bridge 1.2 remote peers (needs the library dev clone: set CCHUB_BRIDGE_SERVER)', () => {
-  it('starts over stdio as 1.2.0, lists remote peers, and sends to them without a "no peer" warning', async () => {
+describe.skipIf(!have)('agent-bridge remote peers (needs the library dev clone: set CCHUB_BRIDGE_SERVER)', () => {
+  it('starts over stdio as 1.3.0, lists remote peers, and sends to them without a "no peer" warning', async () => {
     const dir = path.join(tmp('cchub-ab-'), '.agent-bridge');
     const s = new Srv('aa11', dir);
     try {
       const init = await s.rpc('initialize', { protocolVersion: '2024-11-05' });
-      expect(init.result.serverInfo.version).toBe('1.2.0');
+      expect(init.result.serverInfo.version).toBe('1.3.0');
       // no remote-peers.json: as before
       expect(await s.call('list_peers')).not.toContain('remote');
       expect(await s.call('send_message', { to: 'claude-zz99', body: 'x', wake: false })).toContain('no peer named "claude-zz99"');
@@ -362,5 +399,33 @@ describe.skipIf(!have)('agent-bridge 1.2 remote peers (needs the library dev clo
       fs.writeFileSync(path.join(dir, 'remote-peers.json'), '{ broken'); // a damaged file never breaks the tools
       expect(await s.call('list_peers')).toContain('claude-aa11 (me)');
     } finally { s.close(); }
+  });
+});
+
+describe.skipIf(!have)('agent-bridge 1.3 attachments', () => {
+  it('snapshots files and folders of the checkout into the inbox, skips .git/node_modules, refuses outside paths and empty sends', async () => {
+    const root = tmp('cchub-att-');
+    const dir = path.join(root, '.agent-bridge');
+    fs.mkdirSync(path.join(root, 'docs', 'TASK-9', 'node_modules'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'docs', 'TASK-9', 'plan.md'), 'plan');
+    fs.writeFileSync(path.join(root, 'docs', 'TASK-9', 'node_modules', 'x.js'), 'x');
+    fs.writeFileSync(path.join(root, 'notes.txt'), 'n');
+    fs.mkdirSync(path.join(root, 'empty'));
+    const srv = new Srv('aa11', dir, root);
+    try {
+      await srv.rpc('initialize', { protocolVersion: '2024-11-05' });
+      const sent = await srv.call('send_message', { to: 'claude-bb22', body: 'here is the plan', wake: false, attach: ['docs/TASK-9', path.join(root, 'notes.txt')] });
+      expect(sent).toMatch(/with 2 file\(s\)/);
+      const id = /^sent ([0-9a-f]+)/.exec(sent)![1];
+      const inbox = path.join(dir, 'inbox', id);
+      expect(fs.readFileSync(path.join(inbox, 'docs', 'TASK-9', 'plan.md'), 'utf8')).toBe('plan');
+      expect(fs.existsSync(path.join(inbox, 'docs', 'TASK-9', 'node_modules'))).toBe(false);
+      const line = fs.readFileSync(path.join(dir, 'messages.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l)).find((l) => l.id === id);
+      expect(line.attach).toEqual(['docs/TASK-9', 'notes.txt']);
+      const outside = await srv.rpc('tools/call', { name: 'send_message', arguments: { to: 'claude-bb22', body: 'x', wake: false, attach: ['/etc/hostname'] } });
+      expect(JSON.stringify(outside)).toMatch(/outside the checkout/);
+      const empty = await srv.rpc('tools/call', { name: 'send_message', arguments: { to: 'claude-bb22', body: 'x', wake: false, attach: [path.join(root, 'empty')] } });
+      expect(JSON.stringify(empty)).toMatch(/nothing to send/);
+    } finally { srv.close(); }
   });
 });
