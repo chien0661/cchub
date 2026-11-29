@@ -5,6 +5,9 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { loadConfig, paths, type Session } from '@cchub/core';
 
+/** systemd Environment= value, quoted: PATH on WSL contains spaces (Program Files). */
+const sdq = (v: string) => `"${v.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/%/g, '%%')}"`;
+
 /** Small client for the daemon REST API. */
 export async function api<T = any>(method: string, pathname: string, body?: unknown): Promise<T> {
   const cfg = loadConfig();
@@ -56,8 +59,8 @@ Restart=on-failure
 RestartSec=3
 # Only stop the daemon on restart: tmux and the Claude sessions it started must keep running.
 KillMode=process
-Environment=PATH=${process.env.PATH}
-Environment=HOME=${os.homedir()}
+Environment=${sdq(`PATH=${process.env.PATH}`)}
+Environment=${sdq(`HOME=${os.homedir()}`)}
 ${process.env.CCHUB_HOME ? `Environment=CCHUB_HOME=${process.env.CCHUB_HOME}\n` : ''}
 [Install]
 WantedBy=default.target
