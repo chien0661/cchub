@@ -345,6 +345,9 @@ ss.command('trust <id>').description('Answer Yes to Claude\'s "trust this folder
 ss.command('resume <id>').description('Restart an exited session, continuing its conversation').action(act(async (id: string) => {
   printSession(await d.api('POST', `/api/sessions/${id}/resume`));
 }));
+ss.command('reload <id>').description('Claude quits and resumes the same conversation (loads skills/plugins/MCP again)').action(act(async (id: string) => {
+  printSession(await d.api('POST', `/api/sessions/${id}/reload`));
+}));
 ss.command('kill <id>').option('--remove-worktree', 'also delete its git worktree').action(act(async (id: string, o: any) => {
   await d.api('DELETE', `/api/sessions/${id}${o.removeWorktree ? '?worktree=remove' : ''}`);
   console.log(`killed ${id}`);
