@@ -5,8 +5,10 @@ import path from 'node:path';
 import { loadConfig, paths, writeBridgeSettings } from '@cchub/core';
 import { SessionManager } from './manager.js';
 import { createServer, route } from './server.js';
+import { HttpError } from './manager.js';
 import { Fleet, RemoteNode } from './nodes.js';
 import { startHub } from './hub.js';
+import { readResources, type Resources } from './resources.js';
 import { startLink, type LinkHandle } from './link.js';
 
 const log = (...a: unknown[]) => console.log(new Date().toISOString(), ...a);
@@ -59,7 +61,32 @@ async function main() {
     return { results: await fleet.syncLibrary(cfg.machine) };
   });
 
-  const server = createServer(cfg, mgr, [machines, libraryPushed]);
+  // the CLI on the hub can reach sessions/projects of other machines in the fleet
+  const remote = (m: string) => {
+    const n = fleet.nodes.get(m);
+    if (!n) throw new HttpError(404, `unknown machine ${m} (cchub hub machines)`);
+    if (!n.online) throw new HttpError(409, `${m} is offline`);
+    return n;
+  };
+  const fleetProjects = route('GET', '/api/fleet/:machine/projects', (_r, _b, p) => remote(p.machine).projects());
+  const fleetSessions = route('GET', '/api/fleet/:machine/sessions', (_r, _b, p) => remote(p.machine).sessions());
+  const fleetCreate = route('POST', '/api/fleet/:machine/sessions', (_r, b, p) => {
+    if (!b.project) throw new HttpError(400, 'project is required');
+    return remote(p.machine).create(String(b.project), { title: b.title, worktree: !!b.worktree, claudeArgs: b.claudeArgs });
+  });
+
+  // CPU / memory / disk of every machine (just this one on a node)
+  const resources = route('GET', '/api/resources', async () => {
+    const list = link ? [fleet.nodes.get(cfg.machine) ?? null] : [...fleet.nodes.values()];
+    return Promise.all(list.map(async (n): Promise<Resources> => {
+      if (!n) return { ...(await readResources()), machine: cfg.machine };
+      if (!n.online) return { machine: n.machine, error: 'offline' } as Resources;
+      try { return { ...(await n.resources()), machine: n.machine }; }
+      catch (e: any) { return { machine: n.machine, error: /unknown method/.test(e.message) ? 'cchub there is too old — update it' : e.message } as Resources; }
+    }));
+  });
+
+  const server = createServer(cfg, mgr, [machines, libraryPushed, fleetProjects, fleetSessions, fleetCreate, resources]);
   server.listen(cfg.port, '127.0.0.1', () => log(`cchub daemon "${cfg.machine}" on 127.0.0.1:${cfg.port}, ${mgr.list().length} session(s)`));
   server.on('error', (e: any) => {
     log(e.code === 'EADDRINUSE' ? `port ${cfg.port} in use: another daemon running?` : e.message);

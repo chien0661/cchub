@@ -12,6 +12,7 @@ import type { AdoptOptions, CreatedSession, DuplicateEvent, PermissionDecision, 
 import type { Peer } from './rpc.js';
 import { runLibraryPull, type PullSummary } from './libsync.js';
 import { planUsage, type PlanUsage } from './usage.js';
+import { formatResources, readResources, type Resources } from './resources.js';
 import { prepareFiles, type DeliveryResult, type OutFile, type OutMessage } from './outbox.js';
 
 export type FSession = Session & { machine: string };
@@ -59,6 +60,8 @@ export interface NodeApi {
   setRemotePeers(peers: (RemotePeer & { project: string })[]): Promise<void>;
   /** Claude plan usage of the account logged in on that machine. */
   usage(): Promise<PlanUsage>;
+  /** CPU, memory and disk use of that machine. */
+  resources(): Promise<Resources>;
   /** Sessions (and other agent-bridge peers) of a project on that machine. */
   peers(project?: string): Promise<PeerInfo[]>;
   /** Peers and active claims of a project on that machine. */
@@ -68,7 +71,7 @@ export interface NodeApi {
 }
 
 /** Methods a hub may invoke on a node over the link. */
-export const NODE_METHODS = ['projects', 'create', 'send', 'keys', 'interrupt', 'screen', 'kill', 'resume', 'trust', 'upload', 'libraryPull', 'fetchFile', 'externals', 'adopt', 'usage', 'peers', 'board', 'mute', 'stopDuplicate', 'relayIn', 'relayFailed', 'setRemotePeers'] as const;
+export const NODE_METHODS = ['projects', 'create', 'send', 'keys', 'interrupt', 'screen', 'kill', 'resume', 'trust', 'upload', 'libraryPull', 'fetchFile', 'externals', 'adopt', 'usage', 'resources', 'peers', 'board', 'mute', 'stopDuplicate', 'relayIn', 'relayFailed', 'setRemotePeers'] as const;
 
 export function saveUpload(sessionId: string, name: string, data: Buffer): string {
   const dir = path.join(paths.home, 'uploads', sessionId.replace(/[^\w-]/g, '_'));
@@ -105,6 +108,7 @@ export class LocalNode implements NodeApi {
   async externals() { return this.mgr.externals(); }
   adopt(ref: string | undefined, opts: AdoptOptions = {}) { return this.mgr.adopt(ref, { ...opts, whenIdle: false }) as Promise<Session>; }
   usage() { return planUsage(); }
+  async resources() { return { ...(await readResources()), sessions: this.mgr.list().filter((s) => s.status !== 'exited').length }; }
   async peers(project?: string) { return this.mgr.peers(project); }
   async board(project?: string) { return this.mgr.board(project); }
   async mute(id: string, minutes: number) { return this.mgr.mute(id, minutes); }
@@ -146,6 +150,7 @@ export class RemoteNode implements NodeApi {
   externals() { return this.call<ExternalSession[]>('externals', []); }
   adopt(ref: string | undefined, opts: AdoptOptions = {}) { return this.call<Session>('adopt', [ref, opts], 60_000); }
   usage() { return this.call<PlanUsage>('usage', [], 30_000); }
+  resources() { return this.call<Resources>('resources', [], 30_000); }
   peers(project?: string) { return this.call<PeerInfo[]>('peers', [project]); }
   board(project?: string) { return this.call<BoardInfo>('board', [project]); }
   mute(id: string, minutes: number) { return this.call<{ id: string; until?: string }>('mute', [id, minutes]); }

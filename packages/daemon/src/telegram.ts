@@ -17,6 +17,7 @@ import { describeTool, dialogOnScreen, needsUser, TRUST_MSG, type PermissionDeci
 import { keyOf, splitKey, type Fleet, type FSession, type NodeApi, type ProjectInfo } from './nodes.js';
 import { chunkMarkdown, mdToTelegramHtml } from './tgformat.js';
 import { formatAlert, formatUsage, usageAlerts, type PlanUsage } from './usage.js';
+import { formatResources, type Resources } from './resources.js';
 import { MirrorCoalescer, peerLine, type BoardInfo, type PeerInfo } from './bridge.js';
 import { limiter, rewriteReply, worthRewriting } from './friendly.js';
 import { MAX_CAPTION, planDelivery, type DeliveryResult, type OutFile, type OutKind, type OutMessage } from './outbox.js';
@@ -93,6 +94,8 @@ export const BOT_COMMANDS = [
   { command: 'sessions', description: 'List sessions and their state' },
   { command: 'new', description: 'Start Claude: /new [machine:]<project> [wt] [mode=plan]' },
   { command: 'usage', description: 'Claude plan usage (5h / week)' },
+  { command: 'res', description: 'CPU, RAM and disk of every machine' },
+  { command: 'compact', description: 'Compact this session\'s context: /compact [focus]' },
   { command: 'screen', description: 'Terminal screen of this session [lines]' },
   { command: 'status', description: 'State of this session' },
   { command: 'esc', description: 'Interrupt Claude (Esc)' },
@@ -120,6 +123,7 @@ export const HELP = `CCHub bot
 In the General topic:
   /machines — connected machines
   /usage — Claude plan usage (5h session, week) on every machine — works in any topic
+  /res — CPU, RAM, swap and disk use of every machine — works in any topic
   /libsync — pull the shared library on every machine
   /projects — registered projects (all machines)
   /sessions — sessions and their state
@@ -127,6 +131,7 @@ In the General topic:
 In a session topic:
   just type — sent to Claude
   /screen [lines] — current terminal screen
+  /compact [focus] — compact Claude's context (when it is idle)
   /esc — interrupt (Esc)     /keys <k…> — raw keys (e.g. /keys Down Enter)
   /trust — answer Yes to "trust this folder"
   /peers [on|off] — sessions of this project; show or hide their messages to each other
@@ -747,6 +752,12 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
     for (const part of chunk(text || '(empty)', 3800)) await ctx.reply('```\n' + part.replace(/```/g, "'''") + '\n```', { parse_mode: 'Markdown' }).catch(() => ctx.reply(part));
   }));
   cmd('esc', (ctx) => needSession(ctx, async (s, n) => { await n.interrupt(s.id); return ctx.reply('⎋ Esc sent'); }));
+  cmd('compact', (ctx) => needSession(ctx, async (s, n) => {
+    if (s.status !== 'idle') return ctx.reply(`⏳ ${s.id} is ${s.status} — compact when it is idle (or /esc first).`);
+    const focus = String(ctx.match ?? '').replace(/[\r\n]+/g, ' ').trim();
+    await n.send(s.id, `/compact${focus ? ` ${focus}` : ''}`);
+    return ctx.reply(`🗜 Compacting ${s.id}'s context${focus ? ` (focus: ${focus})` : ''}… Claude replies here when it is done.`);
+  }));
   cmd('keys', (ctx) => needSession(ctx, async (s, n) => {
     const keys = ctx.match.split(/\s+/).filter(Boolean);
     if (!keys.length) return ctx.reply('Usage: /keys Down Enter   (tmux key names: Enter Escape Up Down Tab C-c 1 2 …)');
@@ -854,6 +865,15 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
     return ctx.reply([...results.map((u) => formatUsage(u)), ...off].join('\n\n'));
   });
 
+  cmd('res', async (ctx) => {
+    const results = await Promise.all(nodes().map(async (n): Promise<Resources> => {
+      if (!n.online) return { machine: n.machine, error: 'offline' } as Resources;
+      try { return { ...(await n.resources()), machine: n.machine }; }
+      catch (e: any) { return { machine: n.machine, error: /unknown method/.test(e.message) ? 'cchub there is too old — update it (git pull, build, restart)' : e.message } as Resources; }
+    }));
+    return replyLong(ctx, results.map(formatResources).join('\n\n'));
+  });
+
   cmd('adopt', async (ctx) => {
     const groups = await Promise.all(nodes().filter((n) => n.online).map(async (n) => {
       try { return { n, list: await n.externals() }; } catch (e: any) { return { n, list: [], error: e.message as string }; }
@@ -910,17 +930,17 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
         .text('⎋ Esc', 'm:esc').text('✅ Trust folder', 'm:trust').row()
         .text('📎 Get file', 'm:get').text('⌨ Keys', 'm:keys').row()
         .text('👥 Peers', 'm:peers').text('📌 Board', 'm:board').row()
-        .text('🔇 Mute 30m', 'm:mute').row()
+        .text('🔇 Mute 30m', 'm:mute').text('🗜 Compact', 'm:compact').row()
         .text('↵ Enter', 'k:Enter').text('↑', 'k:Up').text('↓', 'k:Down').text('1', 'k:1').text('2', 'k:2').text('3', 'k:3').row()
         .text('▶️ Resume', 'm:resume').text('🛑 Kill', 'm:killask').row()
         .text(friendlyOn(s) ? '📝 Plain replies' : '✨ Easy replies', 'm:friendly')
-        .text('📊 Usage', 'm:usage').row().text('📋 All sessions', 'm:sessions');
+        .text('📊 Usage', 'm:usage').row().text('📋 All sessions', 'm:sessions').text('💻 Resources', 'm:res');
       return { text: `${ICON[s.status]} ${s.project} · ${s.title} (${s.id}${label(s) ? ` on ${s.machine}` : ''}) — ${s.status}${s.waitingFor ? `\n⚠ ${s.waitingFor}` : ''}\nType normally to talk to Claude.`, kb };
     }
     kb.text('📋 Sessions', 'm:sessions').text('➕ New session', 'm:newpick').row()
       .text('📁 Projects', 'm:projects').text('🖥 Machines', 'm:machines').row()
       .text('📊 Usage', 'm:usage').text('📥 Adopt terminal', 'm:adopt').row()
-      .text('🔄 Sync library', 'm:libsync').text('❓ Help', 'm:help');
+      .text('💻 Resources', 'm:res').text('🔄 Sync library', 'm:libsync').row().text('❓ Help', 'm:help');
     return { text: 'CCHub — tap a command. In a session topic, /menu shows that session\'s controls.', kb };
   }
   const showMenu = (ctx: Context) => { const m = menuFor(ctx); return ctx.reply(m.text, { reply_markup: m.kb }); };
