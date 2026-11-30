@@ -13,7 +13,7 @@ import type { Peer } from './rpc.js';
 import { runLibraryPull, type PullSummary } from './libsync.js';
 import { planUsage, type PlanUsage } from './usage.js';
 import { readResources, type Resources } from './resources.js';
-import { selfUpdate, type UpdateResult } from './selfupdate.js';
+import { selfUpdate, type UpdateOptions, type UpdateResult } from './selfupdate.js';
 import { prepareFiles, type DeliveryResult, type OutFile, type OutMessage } from './outbox.js';
 
 export type FSession = Session & { machine: string };
@@ -62,7 +62,7 @@ export interface NodeApi {
   /** Claude plan usage of the account logged in on that machine. */
   usage(): Promise<PlanUsage>;
   /** git pull + build cchub on that machine; restarts its daemon when something changed (restart !== false). */
-  selfUpdate(opts?: { restart?: boolean }): Promise<UpdateResult>;
+  selfUpdate(opts?: UpdateOptions): Promise<UpdateResult>;
   /** Switch a session's permission mode (Claude restarts on the same conversation). */
   setMode(id: string, mode: string): Promise<Session>;
   /** CPU, memory and disk use of that machine. */
@@ -114,7 +114,7 @@ export class LocalNode implements NodeApi {
   adopt(ref: string | undefined, opts: AdoptOptions = {}) { return this.mgr.adopt(ref, { ...opts, whenIdle: false }) as Promise<Session>; }
   usage() { return planUsage(); }
   setMode(id: string, mode: string) { return this.mgr.setMode(id, mode); }
-  selfUpdate(opts: { restart?: boolean } = {}) { return selfUpdate(opts); }
+  selfUpdate(opts: UpdateOptions = {}) { return selfUpdate({ ...opts, root: undefined }); }
   async resources() { return { ...(await readResources()), sessions: this.mgr.list().filter((s) => s.status !== 'exited').length }; }
   async peers(project?: string) { return this.mgr.peers(project); }
   async board(project?: string) { return this.mgr.board(project); }
@@ -159,7 +159,7 @@ export class RemoteNode implements NodeApi {
   usage() { return this.call<PlanUsage>('usage', [], 30_000); }
   resources() { return this.call<Resources>('resources', [], 30_000); }
   setMode(id: string, mode: string) { return this.call<Session>('setMode', [id, mode], 60_000); }
-  selfUpdate(opts: { restart?: boolean } = {}) { return this.call<UpdateResult>('selfUpdate', [opts], 30 * 60_000); }
+  selfUpdate(opts: UpdateOptions = {}) { return this.call<UpdateResult>('selfUpdate', [opts], 30 * 60_000); }
   peers(project?: string) { return this.call<PeerInfo[]>('peers', [project]); }
   board(project?: string) { return this.call<BoardInfo>('board', [project]); }
   mute(id: string, minutes: number) { return this.call<{ id: string; until?: string }>('mute', [id, minutes]); }

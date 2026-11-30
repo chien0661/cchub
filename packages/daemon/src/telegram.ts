@@ -21,6 +21,7 @@ import { formatAlert, formatUsage, usageAlerts, type PlanUsage } from './usage.j
 import { formatResources, type Resources } from './resources.js';
 import { reloadBlocker, reloadSession } from './reload.js';
 import { formatUpdate, noticeFile, scheduleRestart } from './selfupdate.js';
+import { autoUpdateRound } from './autoupdate.js';
 import { MirrorCoalescer, peerLine, type BoardInfo, type PeerInfo } from './bridge.js';
 import { limiter, rewriteReply, worthRewriting } from './friendly.js';
 import { MAX_CAPTION, planDelivery, type DeliveryResult, type OutFile, type OutKind, type OutMessage } from './outbox.js';
@@ -131,6 +132,7 @@ In the General topic:
   /usage — Claude plan usage (5h session, week) on every machine — works in any topic
   /res — CPU, RAM, swap and disk use of every machine — works in any topic
   /upgrade — upgrade cchub on every machine (git pull, build, restart the daemon; sessions keep running)
+    (also runs by itself every hour on machines with no busy session; telegram.autoUpdate in config.json = minutes, 0 = off)
   /libsync — pull the shared library on every machine
   /projects — registered projects (all machines)
   /sessions — sessions and their state
@@ -896,6 +898,32 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
       }
     } finally { updating = false; }
   });
+
+  // ---------- automatic updates: every machine, when its sessions are quiet; news goes to General ----------
+  const updateErrors = new Map<string, string>();
+  async function autoUpdateTick() {
+    const minutes = loadConfig().telegram.autoUpdate ?? 60;
+    if (!minutes || updating) return;
+    updating = true;
+    try {
+      const round = await autoUpdateRound(nodes(), fleet.all(), updateErrors);
+      if (round.deferred.length) log('auto update: busy, next round:', round.deferred.join(', '));
+      const chat = chatId();
+      if (round.report.length && chat) {
+        const tail = round.restartLocal ? `\n\n🔄 ${fleet.localMachine} (this bot) restarts now; back in a few seconds.` : '';
+        await safe('auto update', () => bot.api.sendMessage(chat, `⬆️ Auto update\n\n${round.report.map(formatUpdate).join('\n\n')}${tail}`, { disable_notification: !round.report.some((r) => r.error) }));
+      }
+      if (round.restartLocal) {
+        if (chat) try { writeJson(noticeFile(), { chat, text: `✅ ${fleet.localMachine} restarted on ${round.restartLocal.to}.` }); } catch { /* nicety */ }
+        scheduleRestart();
+      }
+    } finally { updating = false; }
+  }
+  const scheduleAutoUpdate = (first: boolean) => {
+    const minutes = loadConfig().telegram.autoUpdate ?? 60;
+    setTimeout(() => { void autoUpdateTick().catch((e) => log('auto update:', e.message)).finally(() => scheduleAutoUpdate(false)); }, first ? 5 * 60_000 : Math.max(5, minutes || 60) * 60_000).unref();
+  };
+  scheduleAutoUpdate(true);
 
   cmd('res', async (ctx) => {
     const results = await Promise.all(nodes().map(async (n): Promise<Resources> => {

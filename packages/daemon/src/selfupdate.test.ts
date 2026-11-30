@@ -52,4 +52,17 @@ describe('selfUpdate', () => {
     expect(dirty.error).toMatch(/local changes/);
     expect(formatUpdate({ ...dirty, machine: 'zbook' })).toMatch(/^❌ zbook: local changes/);
   }, 60_000);
+
+  it('auto mode quietly skips a checkout someone works in (other branch or local changes)', async () => {
+    const h = setup();
+    h.push('a.txt', '2', 'change a');
+    fs.writeFileSync(path.join(h.machine, 'a.txt'), 'local edit');
+    expect(await selfUpdate({ root: h.machine, restart: false, auto: true })).toEqual({ skipped: 'local changes' });
+    git(h.machine, 'checkout', '-q', 'a.txt');
+    git(h.machine, 'checkout', '-q', '-b', 'feature');
+    expect(await selfUpdate({ root: h.machine, restart: false, auto: true })).toEqual({ skipped: 'on branch feature' });
+    git(h.machine, 'checkout', '-q', 'master');
+    const r = await selfUpdate({ root: h.machine, restart: false, auto: true });
+    expect(r.commits).toHaveLength(1);
+  }, 60_000);
 });
