@@ -102,6 +102,21 @@ describe('SessionManager.hook', () => {
     expect(m.get('d1').waitingFor).toBeUndefined();
   });
 
+  it('reports a dialog that pops up while idle after two checks, once', () => {
+    const m = manager([]);
+    const seen: any[] = [];
+    m.on('notification', (_s: any, n: any) => seen.push(n));
+    const screen = '  Teach auto mode about your environment?\n  ❯ Also scan shell history     off\n    Continue\n  ↑/↓ to navigate · Space to toggle · Esc to cancel';
+    (m as any).tmux.windows = () => new Map([['p:i1', { dead: false }]]);
+    (m as any).tmux.capture = () => screen;
+    m['sessions'].set('i1', { id: 'i1', project: 'p', title: 't', cwd: '/tmp', target: '=p:i1', status: 'idle', createdAt: '', updatedAt: '' });
+    m.reconcile();
+    expect(seen).toHaveLength(0);
+    m.reconcile(); m.reconcile();
+    expect(seen).toEqual([{ type: 'screen_dialog', message: expect.stringContaining('Teach auto mode') }]);
+    expect(m.get('i1')).toMatchObject({ status: 'idle', waitingFor: 'Teach auto mode about your environment?' });
+  });
+
   it('ignores hooks from sessions it does not own', async () => {
     const m = manager([]);
     expect(await m.hook('Stop', 'zzz', { last_assistant_message: 'x' })).toEqual({});
