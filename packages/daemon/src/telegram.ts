@@ -461,6 +461,12 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
       await sendToSession(s, `🟠 ${TRUST_MSG}.\n${s.cwd}`, { reply_markup: new InlineKeyboard().text('✅ Trust', `trust:${keyOf(s)}`).text('🛑 Kill', `kill:${keyOf(s)}`) });
       return;
     }
+    if (n.type === 'startup_dialog') {
+      await ensureTopic(s);
+      const body = String(n.message ?? '').slice(0, 3000).replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]!));
+      await sendToSession(s, `🟠 Claude is asking something before it starts:\n<pre>${body}</pre>\nPick with ↑ ↓ then ↵ Enter (or press the option number).`, { reply_markup: dialogKeys(), parse_mode: 'HTML' });
+      return;
+    }
     if (!needsUser(n.type, n.message)) return;
     // handled by the PermissionRequest / question buttons while they are open
     if (n.type === 'permission_prompt' && waitingOnTelegram(keyOf(s))) return;
