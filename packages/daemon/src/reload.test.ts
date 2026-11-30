@@ -47,3 +47,18 @@ describe('reload', () => {
     expect(f.log).toEqual(['send /exit']);
   });
 });
+
+describe('permission mode', async () => {
+  const { normalizeMode, permissionModeOf } = await import('@cchub/core');
+  it('understands short names and command lines', () => {
+    expect(normalizeMode('bypass')).toBe('bypassPermissions');
+    expect(normalizeMode('BypassPermissions')).toBe('bypassPermissions');
+    expect(normalizeMode('acceptedits')).toBe('acceptEdits');
+    expect(normalizeMode('auto')).toBe('auto');
+    expect(normalizeMode('root')).toBeUndefined();
+    expect(permissionModeOf(['--model', 'opus', '--permission-mode', 'plan'])).toBe('plan');
+    expect(permissionModeOf(['--permission-mode=auto'])).toBe('auto');
+    expect(permissionModeOf(['--dangerously-skip-permissions'])).toBe('bypassPermissions');
+    expect(permissionModeOf([])).toBeUndefined();
+  });
+});

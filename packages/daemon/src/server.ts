@@ -71,6 +71,7 @@ export function createServer(cfg: HubConfig, mgr: SessionManager, extra: Route[]
     }),
     route('POST', '/api/adopt', (_r, b) => mgr.adopt(b.ref ? String(b.ref) : undefined, { kill: !!b.kill, force: !!b.force, cwd: b.cwd, title: b.title, project: b.project, whenIdle: !!b.whenIdle })),
     route('GET', '/api/sessions/:id', (_r, _b, p) => mgr.get(p.id)),
+    route('POST', '/api/sessions/:id/mode', (_r, b, p) => mgr.setMode(p.id, String(b.mode ?? ''))),
     route('POST', '/api/sessions/:id/reload', async (_r, _b, p) => {
       try { await reloadSession({ get: (id) => mgr.list().find((x) => x.id === id), send: (id, t) => mgr.send(id, t).then(() => {}), resume: async (id) => mgr.resume(id) }, mgr.get(p.id).id); }
       catch (e: any) { throw e instanceof HttpError ? e : new HttpError(409, e.message); }

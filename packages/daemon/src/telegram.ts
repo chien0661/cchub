@@ -12,7 +12,7 @@ import crypto from 'node:crypto';
 import https from 'node:https';
 import path from 'node:path';
 import { Bot, InlineKeyboard, InputFile, type CommandContext, type Context } from 'grammy';
-import { ipv4Agent, questionTimeout, loadConfig, paths, readJson, saveConfig, writeJson, type HubConfig, type Session } from '@cchub/core';
+import { ipv4Agent, normalizeMode, PERMISSION_MODES, questionTimeout, loadConfig, paths, readJson, saveConfig, writeJson, type HubConfig, type Session } from '@cchub/core';
 import { describeTool, dialogOnScreen, needsUser, TRUST_MSG, type PermissionDecision } from './manager.js';
 import { keyOf, splitKey, type Fleet, type FSession, type NodeApi, type ProjectInfo } from './nodes.js';
 import { chunkMarkdown, mdToTelegramHtml } from './tgformat.js';
@@ -109,6 +109,7 @@ export const BOT_COMMANDS = [
   { command: 'mute', description: 'Stop session-to-session nudges: /mute <id> [minutes]' },
   { command: 'trust', description: 'Answer Yes to "trust this folder"' },
   { command: 'resume', description: 'Restart an exited session' },
+  { command: 'mode', description: 'Permission mode: /mode bypass|acceptEdits|auto|plan|default' },
   { command: 'reload', description: 'Restart Claude on the same conversation (reload skills/plugins/MCP)' },
   { command: 'kill', description: 'End this session' },
   { command: 'projects', description: 'Registered projects' },
@@ -144,6 +145,7 @@ In a session topic:
 In General:
   /adopt — Claude sessions running in normal terminals; take one over so it runs here (and in tmux)
   /resume — restart an exited session   /kill — end it
+  /mode [bypass|acceptEdits|auto|plan|default] — switch permission mode (restarts on the same conversation)
   /reload — Claude quits and resumes the same conversation, loading skills/plugins/MCP again (when idle)
 Setup:
   /whoami — your Telegram user id
@@ -916,6 +918,26 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
   }));
   cmd('trust', (ctx) => needSession(ctx, async (s, n) => { await n.trust(s.id); return ctx.reply('✅ Trusted'); }));
   cmd('resume', (ctx) => needSession(ctx, (s, n) => n.resume(s.id)));
+  cmd('mode', (ctx) => needSession(ctx, async (s, n) => {
+    const want = String(ctx.match ?? '').trim();
+    if (!want) {
+      const kb = new InlineKeyboard().text('🔓 bypass', 'md:bypassPermissions').text('✏️ acceptEdits', 'md:acceptEdits').row()
+        .text('🤖 auto', 'md:auto').text('📝 plan', 'md:plan').text('🛡 default', 'md:default');
+      return ctx.reply(`🔐 ${s.id} permission mode: ${s.permissionMode ?? 'default (from settings)'}\nSwitch (Claude restarts on the same conversation, when idle):`, { reply_markup: kb });
+    }
+    const mode = normalizeMode(want);
+    if (!mode) return ctx.reply(`Unknown mode "${want}". Use: ${PERMISSION_MODES.join(', ')} (bypass = bypassPermissions)`);
+    const why = s.status === 'exited' ? undefined : reloadBlocker(s);
+    if (why) return ctx.reply(`⏳ ${why}.`);
+    await ctx.reply(`🔄 ${s.id} → ${mode}${mode === 'bypassPermissions' ? ' ⚠ Claude runs every tool without asking (edits, shell commands)' : ''}. Restarting on the same conversation…`);
+    let done: Session;
+    try { done = await n.setMode(s.id, mode); }
+    catch (e: any) {
+      if (!/unknown method/.test(e.message)) throw e;
+      return ctx.reply(`❌ cchub on ${s.machine} is too old for /mode — update it there.`);
+    }
+    return ctx.reply(`✅ ${s.id} runs in ${done.permissionMode ?? mode} mode. It is starting; type when it is idle (/status).`);
+  }));
   cmd('reload', (ctx) => needSession(ctx, async (s, n) => {
     const why = s.status === 'exited' ? undefined : reloadBlocker(s);
     if (why) return ctx.reply(`⏳ ${why}.`);
@@ -924,7 +946,7 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
     return ctx.reply(`✅ ${s.id} restarted on the same conversation. It is starting; type when it is idle (/status).`);
   }));
   cmd('kill', (ctx) => needSession(ctx, (s, n) => n.kill(s.id)));
-  cmd('status', (ctx) => needSession(ctx, (s) => ctx.reply(`${ICON[s.status]} ${s.status}${s.waitingFor ? ` — ${s.waitingFor}` : ''}\n${s.machine}: ${s.cwd}`)));
+  cmd('status', (ctx) => needSession(ctx, (s) => ctx.reply(`${ICON[s.status]} ${s.status}${s.waitingFor ? ` — ${s.waitingFor}` : ''}\n${s.machine}: ${s.cwd}${s.permissionMode ? `\nmode: ${s.permissionMode}` : ''}`)));
 
   // ---------- /menu: every command as a button ----------
   /** Commands that need an argument: a tap explains how to type them. */
@@ -942,7 +964,7 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
         .text('👥 Peers', 'm:peers').text('📌 Board', 'm:board').row()
         .text('🔇 Mute 30m', 'm:mute').text('🗜 Compact', 'm:compact').row()
         .text('↵ Enter', 'k:Enter').text('↑', 'k:Up').text('↓', 'k:Down').text('1', 'k:1').text('2', 'k:2').text('3', 'k:3').row()
-        .text('▶️ Resume', 'm:resume').text('🔄 Reload', 'm:reload').text('🛑 Kill', 'm:killask').row()
+        .text('▶️ Resume', 'm:resume').text('🔄 Reload', 'm:reload').text('🔐 Mode', 'm:mode').text('🛑 Kill', 'm:killask').row()
         .text(friendlyOn(s) ? '📝 Plain replies' : '✨ Easy replies', 'm:friendly')
         .text('📊 Usage', 'm:usage').row().text('📋 All sessions', 'm:sessions').text('💻 Resources', 'm:res');
       return { text: `${ICON[s.status]} ${s.project} · ${s.title} (${s.id}${label(s) ? ` on ${s.machine}` : ''}) — ${s.status}${s.waitingFor ? `\n⚠ ${s.waitingFor}` : ''}\nType normally to talk to Claude.`, kb };
@@ -1001,6 +1023,12 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
       if (kind === 'm') {
         await ctx.answerCallbackQuery();
         await runMenu(ctx, rest);
+        return;
+      }
+      if (kind === 'md') { // a /mode button: same as typing /mode <mode> in this topic
+        await ctx.answerCallbackQuery();
+        (ctx as any).match = rest;
+        await handlers.get('mode')!(ctx as any);
         return;
       }
       if (kind === 'raw') {
