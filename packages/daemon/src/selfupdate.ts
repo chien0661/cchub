@@ -17,6 +17,8 @@ export interface UpdateResult {
   commits?: string[];
   installed?: boolean;
   restarting?: boolean;
+  /** Auto update left this machine alone (not on master/main, local changes); not an error. */
+  skipped?: string;
   error?: string;
 }
 
@@ -36,14 +38,23 @@ function run(cmd: string, args: string[], cwd: string, timeoutMs: number): Promi
 
 const npm = () => (process.platform === 'win32' ? 'npm.cmd' : 'npm');
 
-export async function selfUpdate(opts: { root?: string; restart?: boolean } = {}): Promise<UpdateResult> {
+export interface UpdateOptions {
+  root?: string;
+  restart?: boolean;
+  /** Periodic update: quietly skip a checkout that is on another branch or has local changes (someone works there). */
+  auto?: boolean;
+}
+
+export async function selfUpdate(opts: UpdateOptions = {}): Promise<UpdateResult> {
   const root = opts.root ?? repoRoot();
   const git = (...a: string[]) => run('git', a, root, 120_000);
   try {
     if (!fs.existsSync(path.join(root, '.git'))) throw new Error(`${root} is not a git checkout; update it by hand`);
     const branch = await git('rev-parse', '--abbrev-ref', 'HEAD');
+    if (opts.auto && !/^(master|main)$/.test(branch)) return { skipped: `on branch ${branch}` };
     if (branch === 'HEAD') throw new Error('the checkout is on a detached HEAD; check out master first');
     const dirty = await git('status', '--porcelain', '--untracked-files=no');
+    if (dirty && opts.auto) return { skipped: 'local changes' };
     if (dirty) throw new Error(`local changes in ${root}, not pulling:\n${dirty.split('\n').slice(0, 5).join('\n')}`);
     const from = await git('rev-parse', '--short', 'HEAD');
     await git('pull', '--ff-only', '--quiet');

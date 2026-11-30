@@ -16,6 +16,8 @@ export interface TelegramConfig {
   questionTimeout?: number;
   /** Post in General when a plan limit crosses these percentages (empty = off). Default [80, 95]. */
   usageAlerts?: number[];
+  /** Minutes between automatic cchub updates of every machine (git pull, build, restart when idle). 0 = off. Default 60. */
+  autoUpdate?: number;
   /** Model that rewrites long replies for the phone (/friendly). Default "haiku". */
   friendlyModel?: string;
 }
