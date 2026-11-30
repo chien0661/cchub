@@ -77,7 +77,7 @@ async function main() {
   });
 
   // update cchub: on a hub every machine (this one last), on a node just this one
-  const update = route('POST', '/api/update', async () => {
+  const update = route('POST', '/api/upgrade', async () => {
     if (link) { const r = await selfUpdate({ restart: true }); return [{ ...r, machine: cfg.machine }]; }
     const results = await fleet.updateAll();
     const local = results.find((r) => r.machine === cfg.machine);

@@ -97,7 +97,7 @@ export const BOT_COMMANDS = [
   { command: 'sessions', description: 'List sessions and their state' },
   { command: 'new', description: 'Start Claude: /new [machine:]<project> [wt] [mode=plan]' },
   { command: 'usage', description: 'Claude plan usage (5h / week)' },
-  { command: 'update', description: 'Update cchub on every machine (git pull, build, restart)' },
+  { command: 'upgrade', description: 'Upgrade cchub on every machine (git pull, build, restart)' },
   { command: 'res', description: 'CPU, RAM and disk of every machine' },
   { command: 'compact', description: 'Compact this session\'s context: /compact [focus]' },
   { command: 'screen', description: 'Terminal screen of this session [lines]' },
@@ -130,7 +130,7 @@ In the General topic:
   /machines — connected machines
   /usage — Claude plan usage (5h session, week) on every machine — works in any topic
   /res — CPU, RAM, swap and disk use of every machine — works in any topic
-  /update — update cchub on every machine (git pull, build, restart the daemon; sessions keep running)
+  /upgrade — upgrade cchub on every machine (git pull, build, restart the daemon; sessions keep running)
   /libsync — pull the shared library on every machine
   /projects — registered projects (all machines)
   /sessions — sessions and their state
@@ -875,11 +875,11 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
   });
 
   let updating = false;
-  cmd('update', async (ctx) => {
-    if (updating) return ctx.reply('⏳ An update is already running.');
+  cmd('upgrade', async (ctx) => {
+    if (updating) return ctx.reply('⏳ An upgrade is already running.');
     updating = true;
     try {
-      await ctx.reply(`⏳ Updating cchub on ${nodes().map((n) => n.machine).join(', ')}: git pull, build, restart. Claude sessions keep running…`);
+      await ctx.reply(`⏳ Upgrading cchub on ${nodes().map((n) => n.machine).join(', ')}: git pull, build, restart. Claude sessions keep running…`);
       const results = await fleet.updateAll();
       const local = results.find((r) => r.machine === fleet.localMachine);
       const restart = !!local && !local.error && !!local.commits?.length;
@@ -993,7 +993,7 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
     kb.text('📋 Sessions', 'm:sessions').text('➕ New session', 'm:newpick').row()
       .text('📁 Projects', 'm:projects').text('🖥 Machines', 'm:machines').row()
       .text('📊 Usage', 'm:usage').text('📥 Adopt terminal', 'm:adopt').row()
-      .text('💻 Resources', 'm:res').text('🔄 Sync library', 'm:libsync').row().text('⬆️ Update cchub', 'm:update').text('❓ Help', 'm:help');
+      .text('💻 Resources', 'm:res').text('🔄 Sync library', 'm:libsync').row().text('⬆️ Upgrade cchub', 'm:upgrade').text('❓ Help', 'm:help');
     return { text: 'CCHub — tap a command. In a session topic, /menu shows that session\'s controls.', kb };
   }
   const showMenu = (ctx: Context) => { const m = menuFor(ctx); return ctx.reply(m.text, { reply_markup: m.kb }); };
