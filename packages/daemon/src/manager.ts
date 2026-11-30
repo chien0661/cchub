@@ -83,6 +83,8 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
   /** Duplicate-conversation scan period (reconcile runs every 5 s). */
   dupEveryMs = 30_000;
   private readonly bypassAnswered = new Map<string, number>();
+  /** Startup dialog last reported per window (so each one is sent to Telegram once). */
+  private readonly startupDialog = new Map<string, string>();
   private lastDupScan = Date.now(); // the constructor's reconcile must not scan before anyone listens
   private dupSeen = new Set<string>();
   /** Sessions of the same projects on other machines (pushed by the hub), by project. */
@@ -505,6 +507,18 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
           }
         } else if (s.waitingFor === TRUST_MSG) {
           this.update(s, { status: 'starting', waitingFor: undefined });
+        } else if (s.status === 'starting' && dialogOnScreen(screen)) {
+          // any other startup dialog (bypass warning, MCP approval, login…): no hook fires before SessionStart, so tell
+          // the user once per distinct dialog. The status stays "starting", so typed messages keep queuing.
+          const text = dialogText(screen);
+          if (this.startupDialog.get(s.target) !== text) {
+            this.startupDialog.set(s.target, text);
+            this.update(s, { waitingFor: text.split('\n')[0].trim().slice(0, 200) });
+            this.emit('notification', s, { type: 'startup_dialog', message: text });
+          }
+        } else if (this.startupDialog.has(s.target)) {
+          this.startupDialog.delete(s.target);
+          if (s.status === 'starting') this.update(s, { waitingFor: undefined });
         }
       }
     }
@@ -569,6 +583,14 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
 export function dialogOnScreen(screen: string): boolean {
   const tail = screen.split('\n').slice(-15).join('\n');
   return /Enter to (select|confirm)|Esc to cancel|Do you want to (proceed|make this edit|create)|❯ \d+\. /.test(tail);
+}
+
+/** The dialog part of a terminal screen: last non-empty lines, borders stripped (for a Telegram message). */
+export function dialogText(screen: string, max = 14): string {
+  const lines = screen.split('\n').map((l) => l.replace(/[│╭╮╰╯─━┃┏┓┗┛]+/g, ' ').replace(/\s+$/, '')).filter((l) => l.trim());
+  const tail = lines.slice(-max);
+  const indent = Math.min(...tail.map((l) => /^\s*/.exec(l)![0].length));
+  return tail.map((l) => l.slice(indent)).join('\n');
 }
 
 export function needsUser(type: string | undefined, message: unknown): boolean {

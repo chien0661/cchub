@@ -81,6 +81,27 @@ describe('SessionManager.hook', () => {
     expect(keys).toEqual([['=p:by1', ['Down', 'Enter']]]);
   });
 
+  it('reports any other startup dialog to the user once, and clears it when gone', () => {
+    const m = manager([]);
+    let screen = '╭────╮\n│ New MCP server found in .mcp.json: foo │\n│ ❯ 1. Use this server │\n│   2. Continue without │\n╰────╯\n Enter to confirm · Esc to cancel';
+    const seen: any[] = [];
+    m.on('notification', (_s: any, n: any) => seen.push(n));
+    (m as any).tmux.windows = () => new Map([['p:d1', { dead: false }]]);
+    (m as any).tmux.capture = () => screen;
+    (m as any).tmux.sendKeys = () => { throw new Error('must not answer by itself'); };
+    m['sessions'].set('d1', { id: 'd1', project: 'p', title: 't', cwd: '/tmp', target: '=p:d1', status: 'starting', createdAt: '', updatedAt: '' });
+    m.reconcile();
+    m.reconcile();
+    expect(seen).toHaveLength(1);
+    expect(seen[0].type).toBe('startup_dialog');
+    expect(seen[0].message).toContain('❯ 1. Use this server');
+    expect(seen[0].message).not.toContain('│');
+    expect(m.get('d1')).toMatchObject({ status: 'starting', waitingFor: 'New MCP server found in .mcp.json: foo' });
+    screen = 'loading…';
+    m.reconcile();
+    expect(m.get('d1').waitingFor).toBeUndefined();
+  });
+
   it('ignores hooks from sessions it does not own', async () => {
     const m = manager([]);
     expect(await m.hook('Stop', 'zzz', { last_assistant_message: 'x' })).toEqual({});
