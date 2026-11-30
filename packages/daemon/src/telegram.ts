@@ -14,7 +14,7 @@ import https from 'node:https';
 import path from 'node:path';
 import { Bot, InlineKeyboard, InputFile, type CommandContext, type Context } from 'grammy';
 import { ipv4Agent, normalizeMode, PERMISSION_MODES, questionTimeout, loadConfig, paths, readJson, saveConfig, writeJson, type HubConfig, type Session } from '@cchub/core';
-import { describeTool, dialogOnScreen, needsUser, TRUST_MSG, type PermissionDecision } from './manager.js';
+import { describeTool, dialogOnScreen, dialogText, needsUser, TRUST_MSG, type PermissionDecision } from './manager.js';
 import { keyOf, splitKey, type Fleet, type FSession, type NodeApi, type ProjectInfo } from './nodes.js';
 import { chunkMarkdown, mdToTelegramHtml } from './tgformat.js';
 import { formatAlert, formatUsage, usageAlerts, type PlanUsage } from './usage.js';
@@ -456,7 +456,9 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
   /** Buttons to answer a terminal dialog from the phone (same callbacks as /menu). */
   const dialogKeys = () => new InlineKeyboard()
     .text('🖥 Screen', 'm:screen').text('↵ Enter', 'k:Enter').text('⎋ Esc', 'k:Escape').row()
-    .text('↑', 'k:Up').text('↓', 'k:Down').text('1', 'k:1').text('2', 'k:2').text('3', 'k:3');
+    .text('↑', 'k:Up').text('↓', 'k:Down').text('1', 'k:1').text('2', 'k:2').text('3', 'k:3').row()
+    .text('␣ Space', 'k:Space').text('⇥ Tab', 'k:Tab').text('4', 'k:4').text('5', 'k:5');
+  const pre = (t: string) => `<pre>${t.slice(0, 3000).replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]!))}</pre>`;
   const lastNotice = new Map<string, { text: string; at: number }>();
   fleet.on('notification', async (s, n) => {
     if (n.type === 'trust_prompt') {
@@ -464,10 +466,10 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
       await sendToSession(s, `🟠 ${TRUST_MSG}.\n${s.cwd}`, { reply_markup: new InlineKeyboard().text('✅ Trust', `trust:${keyOf(s)}`).text('🛑 Kill', `kill:${keyOf(s)}`) });
       return;
     }
-    if (n.type === 'startup_dialog') {
+    if (n.type === 'startup_dialog' || n.type === 'screen_dialog') {
       await ensureTopic(s);
-      const body = String(n.message ?? '').slice(0, 3000).replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]!));
-      await sendToSession(s, `🟠 Claude is asking something before it starts:\n<pre>${body}</pre>\nPick with ↑ ↓ then ↵ Enter (or press the option number).`, { reply_markup: dialogKeys(), parse_mode: 'HTML' });
+      const head = n.type === 'startup_dialog' ? 'Claude is asking something before it starts' : 'Claude opened a dialog in the terminal';
+      await sendToSession(s, `🟠 ${head}:\n${pre(String(n.message ?? ''))}\nPick with ↑ ↓ then ↵ Enter (or press the option number); ⎋ Esc closes it.`, { reply_markup: dialogKeys(), parse_mode: 'HTML' });
       return;
     }
     if (!needsUser(n.type, n.message)) return;
@@ -1206,8 +1208,9 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
     // A dialog open in the terminal (question handed back, permission prompt...) would take this text as
     // its answer: keystrokes pick options and Enter submits. Hold it and offer the keys instead.
     // any status: Claude Code also opens dialogs that send no notification (e.g. auto-mode setup after a turn)
-    if (s.status !== 'starting' && dialogOnScreen(await node.screen(s.id, 25).catch(() => ''))) {
-      return ctx.reply(`⚠ Claude is waiting on a dialog in the terminal${s.waitingFor ? `: ${s.waitingFor.slice(0, 200)}` : ''}.\nYour message was NOT sent (it would be typed into the dialog). Answer with the buttons, or 🖥 Screen to see it; send your message again afterwards.`, { reply_markup: dialogKeys() });
+    const screen = s.status === 'starting' ? '' : await node.screen(s.id, 40).catch(() => '');
+    if (screen && dialogOnScreen(screen)) {
+      return ctx.reply(`⚠ Your message was NOT sent: Claude is waiting on this dialog (typing would go into it):\n${pre(dialogText(screen))}\nAnswer with the buttons (↑ ↓ ↵, numbers, ⎋ Esc to close it), then send your message again.`, { reply_markup: dialogKeys(), parse_mode: 'HTML' });
     }
     try {
       const r: any = await node.send(s.id, ctx.message.text);

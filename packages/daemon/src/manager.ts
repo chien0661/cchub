@@ -83,8 +83,8 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
   /** Duplicate-conversation scan period (reconcile runs every 5 s). */
   dupEveryMs = 30_000;
   private readonly bypassAnswered = new Map<string, number>();
-  /** Startup dialog last reported per window (so each one is sent to Telegram once). */
-  private readonly startupDialog = new Map<string, string>();
+  /** Dialog on screen per window that no hook reports (so each one is sent to Telegram once). */
+  private readonly screenDialog = new Map<string, { text: string; title: string; seen: number; notified: boolean }>();
   private lastDupScan = Date.now(); // the constructor's reconcile must not scan before anyone listens
   private dupSeen = new Set<string>();
   /** Sessions of the same projects on other machines (pushed by the hub), by project. */
@@ -507,21 +507,35 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
           }
         } else if (s.waitingFor === TRUST_MSG) {
           this.update(s, { status: 'starting', waitingFor: undefined });
-        } else if (s.status === 'starting' && dialogOnScreen(screen)) {
-          // any other startup dialog (bypass warning, MCP approval, login…): no hook fires before SessionStart, so tell
-          // the user once per distinct dialog. The status stays "starting", so typed messages keep queuing.
-          const text = dialogText(screen);
-          if (this.startupDialog.get(s.target) !== text) {
-            this.startupDialog.set(s.target, text);
-            this.update(s, { waitingFor: text.split('\n')[0].trim().slice(0, 200) });
-            this.emit('notification', s, { type: 'startup_dialog', message: text });
-          }
-        } else if (this.startupDialog.has(s.target)) {
-          this.startupDialog.delete(s.target);
-          if (s.status === 'starting') this.update(s, { waitingFor: undefined });
         }
       }
+      // A dialog no hook tells us about: at startup (bypass warning, MCP approval…) or popped up while idle
+      // (Claude's own panels, e.g. "Teach auto mode…"). Tell the user once per distinct dialog.
+      if (s.status === 'starting' || s.status === 'idle') this.watchDialog(s);
     }
+  }
+
+  private watchDialog(s: Session): void {
+    let screen = '';
+    try { screen = this.tmux.capture(s.target, 40); } catch { return; }
+    const seen = this.screenDialog.get(s.target);
+    if (TRUST_RE.test(screen) || !dialogOnScreen(screen)) {
+      if (seen) {
+        this.screenDialog.delete(s.target);
+        if (seen.notified && s.waitingFor === seen.title) this.update(s, { waitingFor: undefined });
+      }
+      return;
+    }
+    const text = dialogText(screen);
+    if (seen?.text !== text) { this.screenDialog.set(s.target, { text, title: '', seen: 1, notified: false }); }
+    else seen.seen++;
+    const d = this.screenDialog.get(s.target)!;
+    // while idle a dialog must stay two checks in a row (10 s), so a menu passing by is not reported
+    if (d.notified || d.seen < (s.status === 'starting' ? 1 : 2)) return;
+    d.notified = true;
+    d.title = text.split('\n').map((l) => l.trim()).find((l) => l && !/^[─━-]+$/.test(l))?.slice(0, 200) ?? 'dialog';
+    this.update(s, { waitingFor: d.title });
+    this.emit('notification', s, { type: s.status === 'starting' ? 'startup_dialog' : 'screen_dialog', message: text });
   }
 
   /** Handle a Claude hook POST. Returns the JSON body to answer the hook with. */
