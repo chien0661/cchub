@@ -586,6 +586,13 @@ hb.command('machines').alias('ls').description('Machines and whether they are co
   }
 }));
 
+program.command('update').description('Update cchub on every machine of the fleet (git pull, build, restart daemons)').action(act(async () => {
+  console.log(c.dim('git pull + build on every machine, this can take a few minutes…'));
+  const list = await d.api<any[]>('POST', '/api/update');
+  const { formatUpdate } = await import('@cchub/daemon/dist/selfupdate.js' as any);
+  console.log(list.map(formatUpdate).join('\n\n'));
+}));
+
 program.command('res').alias('resources').description('CPU, RAM, swap and disk use of every machine').action(act(async () => {
   const list = await d.api<any[]>('GET', '/api/resources');
   const { formatResources } = await import('@cchub/daemon/dist/resources.js' as any);

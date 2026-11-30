@@ -12,7 +12,8 @@ import type { AdoptOptions, CreatedSession, DuplicateEvent, PermissionDecision, 
 import type { Peer } from './rpc.js';
 import { runLibraryPull, type PullSummary } from './libsync.js';
 import { planUsage, type PlanUsage } from './usage.js';
-import { formatResources, readResources, type Resources } from './resources.js';
+import { readResources, type Resources } from './resources.js';
+import { selfUpdate, type UpdateResult } from './selfupdate.js';
 import { prepareFiles, type DeliveryResult, type OutFile, type OutMessage } from './outbox.js';
 
 export type FSession = Session & { machine: string };
@@ -60,6 +61,8 @@ export interface NodeApi {
   setRemotePeers(peers: (RemotePeer & { project: string })[]): Promise<void>;
   /** Claude plan usage of the account logged in on that machine. */
   usage(): Promise<PlanUsage>;
+  /** git pull + build cchub on that machine; restarts its daemon when something changed (restart !== false). */
+  selfUpdate(opts?: { restart?: boolean }): Promise<UpdateResult>;
   /** Switch a session's permission mode (Claude restarts on the same conversation). */
   setMode(id: string, mode: string): Promise<Session>;
   /** CPU, memory and disk use of that machine. */
@@ -73,7 +76,7 @@ export interface NodeApi {
 }
 
 /** Methods a hub may invoke on a node over the link. */
-export const NODE_METHODS = ['projects', 'create', 'send', 'keys', 'interrupt', 'screen', 'kill', 'resume', 'trust', 'upload', 'libraryPull', 'fetchFile', 'externals', 'adopt', 'usage', 'resources', 'setMode', 'peers', 'board', 'mute', 'stopDuplicate', 'relayIn', 'relayFailed', 'setRemotePeers'] as const;
+export const NODE_METHODS = ['projects', 'create', 'send', 'keys', 'interrupt', 'screen', 'kill', 'resume', 'trust', 'upload', 'libraryPull', 'fetchFile', 'externals', 'adopt', 'usage', 'resources', 'setMode', 'selfUpdate', 'peers', 'board', 'mute', 'stopDuplicate', 'relayIn', 'relayFailed', 'setRemotePeers'] as const;
 
 export function saveUpload(sessionId: string, name: string, data: Buffer): string {
   const dir = path.join(paths.home, 'uploads', sessionId.replace(/[^\w-]/g, '_'));
@@ -111,6 +114,7 @@ export class LocalNode implements NodeApi {
   adopt(ref: string | undefined, opts: AdoptOptions = {}) { return this.mgr.adopt(ref, { ...opts, whenIdle: false }) as Promise<Session>; }
   usage() { return planUsage(); }
   setMode(id: string, mode: string) { return this.mgr.setMode(id, mode); }
+  selfUpdate(opts: { restart?: boolean } = {}) { return selfUpdate(opts); }
   async resources() { return { ...(await readResources()), sessions: this.mgr.list().filter((s) => s.status !== 'exited').length }; }
   async peers(project?: string) { return this.mgr.peers(project); }
   async board(project?: string) { return this.mgr.board(project); }
@@ -155,6 +159,7 @@ export class RemoteNode implements NodeApi {
   usage() { return this.call<PlanUsage>('usage', [], 30_000); }
   resources() { return this.call<Resources>('resources', [], 30_000); }
   setMode(id: string, mode: string) { return this.call<Session>('setMode', [id, mode], 60_000); }
+  selfUpdate(opts: { restart?: boolean } = {}) { return this.call<UpdateResult>('selfUpdate', [opts], 30 * 60_000); }
   peers(project?: string) { return this.call<PeerInfo[]>('peers', [project]); }
   board(project?: string) { return this.call<BoardInfo>('board', [project]); }
   mute(id: string, minutes: number) { return this.call<{ id: string; until?: string }>('mute', [id, minutes]); }
@@ -239,6 +244,24 @@ export class Fleet extends EventEmitter<FleetEvents> {
         if (count) this.emit('peer-message', n.machine, { from: String(msg.from), to: String(msg.to), body: oneLine(msg.body, 300) + clip, project, toIds: rcpt.map((s) => s.id) });
       }).catch((e) => this.relayFailed(from, project, msg, `${n.machine}: ${e.message}`));
     }
+  }
+
+  /**
+   * Update cchub everywhere: the other machines first (each restarts itself), this machine last without
+   * restarting, so the caller can report before it restarts (see scheduleRestart).
+   */
+  async updateAll(): Promise<UpdateResult[]> {
+    const remote = [...this.nodes.values()].filter((n) => !n.local);
+    const results = await Promise.all(remote.map(async (n): Promise<UpdateResult> => {
+      if (!n.online) return { machine: n.machine, error: 'offline' };
+      try { return { ...(await n.selfUpdate({ restart: true })), machine: n.machine }; }
+      catch (e: any) {
+        return { machine: n.machine, error: /unknown method/.test(e.message) ? 'cchub there is too old to update itself; once, on that machine: git pull && npm run build, then restart the daemon' : e.message };
+      }
+    }));
+    const local = [...this.nodes.values()].find((n) => n.local);
+    if (local) results.push({ ...(await local.selfUpdate({ restart: false })), machine: local.machine });
+    return results;
   }
 
   /** Tell the sender's machine that a relay failed (best effort: if that machine is gone too, only the log remains). */

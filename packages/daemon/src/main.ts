@@ -9,6 +9,7 @@ import { HttpError } from './manager.js';
 import { Fleet, RemoteNode } from './nodes.js';
 import { startHub } from './hub.js';
 import { readResources, type Resources } from './resources.js';
+import { scheduleRestart, selfUpdate } from './selfupdate.js';
 import { startLink, type LinkHandle } from './link.js';
 
 const log = (...a: unknown[]) => console.log(new Date().toISOString(), ...a);
@@ -75,6 +76,15 @@ async function main() {
     return remote(p.machine).create(String(b.project), { title: b.title, worktree: !!b.worktree, claudeArgs: b.claudeArgs });
   });
 
+  // update cchub: on a hub every machine (this one last), on a node just this one
+  const update = route('POST', '/api/update', async () => {
+    if (link) { const r = await selfUpdate({ restart: true }); return [{ ...r, machine: cfg.machine }]; }
+    const results = await fleet.updateAll();
+    const local = results.find((r) => r.machine === cfg.machine);
+    if (local && !local.error && local.commits?.length) { local.restarting = true; scheduleRestart(); }
+    return results;
+  });
+
   // CPU / memory / disk of every machine (just this one on a node)
   const resources = route('GET', '/api/resources', async () => {
     const list = link ? [fleet.nodes.get(cfg.machine) ?? null] : [...fleet.nodes.values()];
@@ -86,7 +96,7 @@ async function main() {
     }));
   });
 
-  const server = createServer(cfg, mgr, [machines, libraryPushed, fleetProjects, fleetSessions, fleetCreate, resources]);
+  const server = createServer(cfg, mgr, [machines, libraryPushed, fleetProjects, fleetSessions, fleetCreate, resources, update]);
   server.listen(cfg.port, '127.0.0.1', () => log(`cchub daemon "${cfg.machine}" on 127.0.0.1:${cfg.port}, ${mgr.list().length} session(s)`));
   server.on('error', (e: any) => {
     log(e.code === 'EADDRINUSE' ? `port ${cfg.port} in use: another daemon running?` : e.message);

@@ -9,6 +9,7 @@
  * Sessions may live on this machine or on nodes connected to the hub (see nodes.ts).
  */
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import https from 'node:https';
 import path from 'node:path';
 import { Bot, InlineKeyboard, InputFile, type CommandContext, type Context } from 'grammy';
@@ -19,6 +20,7 @@ import { chunkMarkdown, mdToTelegramHtml } from './tgformat.js';
 import { formatAlert, formatUsage, usageAlerts, type PlanUsage } from './usage.js';
 import { formatResources, type Resources } from './resources.js';
 import { reloadBlocker, reloadSession } from './reload.js';
+import { formatUpdate, noticeFile, scheduleRestart } from './selfupdate.js';
 import { MirrorCoalescer, peerLine, type BoardInfo, type PeerInfo } from './bridge.js';
 import { limiter, rewriteReply, worthRewriting } from './friendly.js';
 import { MAX_CAPTION, planDelivery, type DeliveryResult, type OutFile, type OutKind, type OutMessage } from './outbox.js';
@@ -95,6 +97,7 @@ export const BOT_COMMANDS = [
   { command: 'sessions', description: 'List sessions and their state' },
   { command: 'new', description: 'Start Claude: /new [machine:]<project> [wt] [mode=plan]' },
   { command: 'usage', description: 'Claude plan usage (5h / week)' },
+  { command: 'update', description: 'Update cchub on every machine (git pull, build, restart)' },
   { command: 'res', description: 'CPU, RAM and disk of every machine' },
   { command: 'compact', description: 'Compact this session\'s context: /compact [focus]' },
   { command: 'screen', description: 'Terminal screen of this session [lines]' },
@@ -127,6 +130,7 @@ In the General topic:
   /machines — connected machines
   /usage — Claude plan usage (5h session, week) on every machine — works in any topic
   /res — CPU, RAM, swap and disk use of every machine — works in any topic
+  /update — update cchub on every machine (git pull, build, restart the daemon; sessions keep running)
   /libsync — pull the shared library on every machine
   /projects — registered projects (all machines)
   /sessions — sessions and their state
@@ -870,6 +874,23 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
     return ctx.reply([...results.map((u) => formatUsage(u)), ...off].join('\n\n'));
   });
 
+  let updating = false;
+  cmd('update', async (ctx) => {
+    if (updating) return ctx.reply('⏳ An update is already running.');
+    updating = true;
+    try {
+      await ctx.reply(`⏳ Updating cchub on ${nodes().map((n) => n.machine).join(', ')}: git pull, build, restart. Claude sessions keep running…`);
+      const results = await fleet.updateAll();
+      const local = results.find((r) => r.machine === fleet.localMachine);
+      const restart = !!local && !local.error && !!local.commits?.length;
+      await replyLong(ctx, results.map(formatUpdate).join('\n\n') + (restart ? `\n\n🔄 ${fleet.localMachine} (this bot) restarts now; back in a few seconds.` : ''));
+      if (restart) {
+        try { writeJson(noticeFile(), { chat: ctx.chat!.id, thread: ctx.message?.message_thread_id ?? (ctx as any).callbackQuery?.message?.message_thread_id, text: `✅ ${fleet.localMachine} restarted on ${local!.to}.` }); } catch { /* the notice is a nicety */ }
+        scheduleRestart();
+      }
+    } finally { updating = false; }
+  });
+
   cmd('res', async (ctx) => {
     const results = await Promise.all(nodes().map(async (n): Promise<Resources> => {
       if (!n.online) return { machine: n.machine, error: 'offline' } as Resources;
@@ -972,7 +993,7 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
     kb.text('📋 Sessions', 'm:sessions').text('➕ New session', 'm:newpick').row()
       .text('📁 Projects', 'm:projects').text('🖥 Machines', 'm:machines').row()
       .text('📊 Usage', 'm:usage').text('📥 Adopt terminal', 'm:adopt').row()
-      .text('💻 Resources', 'm:res').text('🔄 Sync library', 'm:libsync').row().text('❓ Help', 'm:help');
+      .text('💻 Resources', 'm:res').text('🔄 Sync library', 'm:libsync').row().text('⬆️ Update cchub', 'm:update').text('❓ Help', 'm:help');
     return { text: 'CCHub — tap a command. In a session topic, /menu shows that session\'s controls.', kb };
   }
   const showMenu = (ctx: Context) => { const m = menuFor(ctx); return ctx.reply(m.text, { reply_markup: m.kb }); };
@@ -1164,6 +1185,12 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
   bot.catch((e) => log('telegram error:', e.message));
   await bot.api.setMyCommands(BOT_COMMANDS).catch((e) => log('telegram setMyCommands:', e.description ?? e.message));
   // keep updates that arrived while the daemon was restarting (Telegram holds them ~24h)
+  // after /update restarted this machine: say so where it was asked
+  const notice = readJson<{ chat?: number; thread?: number; text?: string } | null>(noticeFile(), null);
+  if (notice?.chat && notice.text) {
+    try { fs.unlinkSync(noticeFile()); } catch { /* gone */ }
+    void bot.api.sendMessage(notice.chat, notice.text, notice.thread ? { message_thread_id: notice.thread } : {}).catch(() => {});
+  }
   void bot.start({ drop_pending_updates: false, onStart: () => log(`telegram: @${me.username} polling, chat ${chatId() ?? '(not bound: /bind in a forum group)'}`) });
   return bot;
 }
