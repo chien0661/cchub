@@ -65,4 +65,18 @@ describe('selfUpdate', () => {
     const r = await selfUpdate({ root: h.machine, restart: false, auto: true });
     expect(r.commits).toHaveLength(1);
   }, 60_000);
+
+  it('force stashes local changes and goes back to master', async () => {
+    const h = setup();
+    h.push('a.txt', '2', 'change a');
+    git(h.machine, 'checkout', '-q', '-b', 'feature');
+    fs.writeFileSync(path.join(h.machine, 'a.txt'), 'local edit');
+    const r = await selfUpdate({ root: h.machine, restart: false, force: true });
+    expect(r.error).toBeUndefined();
+    expect(r.commits).toHaveLength(1);
+    expect(r.forced).toEqual(['local changes stashed (git stash list)', 'switched feature → master']);
+    expect(fs.readFileSync(path.join(h.machine, 'a.txt'), 'utf8')).toBe('2');
+    expect(git(h.machine, 'stash', 'list')).toMatch(/cchub upgrade force .* \(was on feature\)/);
+    expect(formatUpdate({ ...r, machine: 'win' })).toMatch(/⚠ switched feature → master$/);
+  }, 60_000);
 });

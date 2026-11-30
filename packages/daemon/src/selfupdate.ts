@@ -19,6 +19,8 @@ export interface UpdateResult {
   restarting?: boolean;
   /** Auto update left this machine alone (not on master/main, local changes); not an error. */
   skipped?: string;
+  /** Force: what was done to the checkout first (local changes stashed, branch switched). */
+  forced?: string[];
   error?: string;
 }
 
@@ -43,6 +45,8 @@ export interface UpdateOptions {
   restart?: boolean;
   /** Periodic update: quietly skip a checkout that is on another branch or has local changes (someone works there). */
   auto?: boolean;
+  /** /upgrade force: stash local changes (kept in `git stash list`) and switch to master/main before pulling. */
+  force?: boolean;
 }
 
 export async function selfUpdate(opts: UpdateOptions = {}): Promise<UpdateResult> {
@@ -50,7 +54,20 @@ export async function selfUpdate(opts: UpdateOptions = {}): Promise<UpdateResult
   const git = (...a: string[]) => run('git', a, root, 120_000);
   try {
     if (!fs.existsSync(path.join(root, '.git'))) throw new Error(`${root} is not a git checkout; update it by hand`);
-    const branch = await git('rev-parse', '--abbrev-ref', 'HEAD');
+    let branch = await git('rev-parse', '--abbrev-ref', 'HEAD');
+    const forced: string[] = [];
+    if (opts.force) {
+      if (await git('status', '--porcelain', '--untracked-files=no')) {
+        await git('-c', 'user.name=cchub', '-c', 'user.email=cchub@localhost', 'stash', 'push', '-m', `cchub upgrade force ${new Date().toISOString()} (was on ${branch})`);
+        forced.push(`local changes stashed (git stash list)`);
+      }
+      if (!/^(master|main)$/.test(branch)) {
+        const main = (await git('rev-parse', '--verify', '--quiet', 'refs/heads/master').then(() => 'master', () => 'main'));
+        await git('checkout', '--quiet', main);
+        forced.push(`switched ${branch} → ${main}`);
+        branch = main;
+      }
+    }
     if (opts.auto && !/^(master|main)$/.test(branch)) return { skipped: `on branch ${branch}` };
     if (branch === 'HEAD') throw new Error('the checkout is on a detached HEAD; check out master first');
     const dirty = await git('status', '--porcelain', '--untracked-files=no');
@@ -59,7 +76,7 @@ export async function selfUpdate(opts: UpdateOptions = {}): Promise<UpdateResult
     const from = await git('rev-parse', '--short', 'HEAD');
     await git('pull', '--ff-only', '--quiet');
     const to = await git('rev-parse', '--short', 'HEAD');
-    if (from === to) return { from, to, commits: [] };
+    if (from === to) return { from, to, commits: [], forced: forced.length ? forced : undefined };
     const commits = (await git('log', '--format=%h %s', '-n', '10', `${from}..${to}`)).split('\n').filter(Boolean);
     const changed = (await git('diff', '--name-only', from, to)).split('\n');
     const installed = changed.some((f) => /(^|\/)package(-lock)?\.json$/.test(f));
@@ -72,7 +89,7 @@ export async function selfUpdate(opts: UpdateOptions = {}): Promise<UpdateResult
       await run(npm(), ['run', 'build'], root, 10 * 60_000).catch(() => {});
       throw new Error(`build of ${to} failed, rolled back to ${from}: ${e.message}`);
     }
-    const r: UpdateResult = { from, to, commits, installed, restarting: opts.restart !== false };
+    const r: UpdateResult = { from, to, commits, installed, restarting: opts.restart !== false, forced: forced.length ? forced : undefined };
     if (r.restarting) scheduleRestart();
     return r;
   } catch (e: any) {
@@ -97,10 +114,12 @@ export function scheduleRestart(delayMs = 1500): void {
 export function formatUpdate(r: UpdateResult): string {
   const name = r.machine ?? 'this machine';
   if (r.error) return `❌ ${name}: ${r.error}`;
-  if (!r.commits?.length) return `✔ ${name}: up to date (${r.to})`;
+  const forced = (r.forced ?? []).map((f) => `  ⚠ ${f}`);
+  if (!r.commits?.length) return [`✔ ${name}: up to date (${r.to})`, ...forced].join('\n');
   return [
     `✅ ${name}: ${r.from} → ${r.to} (${r.commits.length}${r.commits.length >= 10 ? '+' : ''} commit(s))${r.installed ? ' · dependencies installed' : ''}${r.restarting ? ' · restarting' : ''}`,
     ...r.commits.slice(0, 5).map((c) => `  • ${c.length > 70 ? `${c.slice(0, 69)}…` : c}`),
+    ...forced,
   ].join('\n');
 }
 
