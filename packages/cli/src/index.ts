@@ -345,6 +345,9 @@ ss.command('trust <id>').description('Answer Yes to Claude\'s "trust this folder
 ss.command('resume <id>').description('Restart an exited session, continuing its conversation').action(act(async (id: string) => {
   printSession(await d.api('POST', `/api/sessions/${id}/resume`));
 }));
+ss.command('mode <id> <mode>').description('Switch permission mode (default, acceptEdits, plan, auto, bypass); Claude restarts on the same conversation').action(act(async (id: string, mode: string) => {
+  printSession(await d.api('POST', `/api/sessions/${id}/mode`, { mode }));
+}));
 ss.command('reload <id>').description('Claude quits and resumes the same conversation (loads skills/plugins/MCP again)').action(act(async (id: string) => {
   printSession(await d.api('POST', `/api/sessions/${id}/reload`));
 }));

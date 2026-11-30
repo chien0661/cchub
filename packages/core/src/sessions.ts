@@ -33,6 +33,8 @@ export interface Session {
   waitingFor?: string;
   /** Set when the window died without Claude ending the session (killed, e.g. out of memory). */
   lostAt?: string;
+  /** Claude's --permission-mode at launch; kept across resume / reload. */
+  permissionMode?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -469,8 +471,31 @@ export function launchSession(cfg: HubConfig, tmux: Tmux, projectName: string, o
   const now = new Date().toISOString();
   return {
     id, project: project.name, title, cwd, target: `=${tSession}:${window}`,
-    worktree, status: 'starting', claudeSessionId: opts.resume, createdAt: now, updatedAt: now,
+    worktree, status: 'starting', claudeSessionId: opts.resume, permissionMode: permissionModeOf(opts.claudeArgs), createdAt: now, updatedAt: now,
   };
+}
+
+/** Claude Code permission modes, and the short names people type. */
+export const PERMISSION_MODES = ['default', 'acceptEdits', 'plan', 'auto', 'dontAsk', 'bypassPermissions'] as const;
+const MODE_ALIASES: Record<string, string> = { bypass: 'bypassPermissions', yolo: 'bypassPermissions', skip: 'bypassPermissions', accept: 'acceptEdits', edits: 'acceptEdits', ask: 'default', normal: 'default', dontask: 'dontAsk' };
+
+/** The canonical mode for what someone typed ("bypass", "acceptedits"…), or undefined. */
+export function normalizeMode(input: string | undefined): string | undefined {
+  const t = String(input ?? '').trim();
+  if (!t) return undefined;
+  const lower = t.toLowerCase();
+  return PERMISSION_MODES.find((m) => m.toLowerCase() === lower) ?? MODE_ALIASES[lower];
+}
+
+/** The permission mode a claude command line asks for (undefined = Claude's default / settings). */
+export function permissionModeOf(args: string[] | undefined): string | undefined {
+  if (!args) return undefined;
+  if (args.includes('--dangerously-skip-permissions')) return 'bypassPermissions';
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--permission-mode') return args[i + 1];
+    if (args[i].startsWith('--permission-mode=')) return args[i].slice('--permission-mode='.length);
+  }
+  return undefined;
 }
 
 /** A Claude Code process started outside CCHub (e.g. in a normal terminal). */
