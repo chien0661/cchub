@@ -250,17 +250,17 @@ export class Fleet extends EventEmitter<FleetEvents> {
    * Update cchub everywhere: the other machines first (each restarts itself), this machine last without
    * restarting, so the caller can report before it restarts (see scheduleRestart).
    */
-  async updateAll(): Promise<UpdateResult[]> {
+  async updateAll(opts: { force?: boolean } = {}): Promise<UpdateResult[]> {
     const remote = [...this.nodes.values()].filter((n) => !n.local);
     const results = await Promise.all(remote.map(async (n): Promise<UpdateResult> => {
       if (!n.online) return { machine: n.machine, error: 'offline' };
-      try { return { ...(await n.selfUpdate({ restart: true })), machine: n.machine }; }
+      try { return { ...(await n.selfUpdate({ restart: true, force: opts.force })), machine: n.machine }; }
       catch (e: any) {
         return { machine: n.machine, error: /unknown method/.test(e.message) ? 'cchub there is too old to update itself; once, on that machine: git pull && npm run build, then restart the daemon' : e.message };
       }
     }));
     const local = [...this.nodes.values()].find((n) => n.local);
-    if (local) results.push({ ...(await local.selfUpdate({ restart: false })), machine: local.machine });
+    if (local) results.push({ ...(await local.selfUpdate({ restart: false, force: opts.force })), machine: local.machine });
     return results;
   }
 

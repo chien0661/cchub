@@ -98,7 +98,7 @@ export const BOT_COMMANDS = [
   { command: 'sessions', description: 'List sessions and their state' },
   { command: 'new', description: 'Start Claude: /new [machine:]<project> [wt] [mode=plan]' },
   { command: 'usage', description: 'Claude plan usage (5h / week)' },
-  { command: 'upgrade', description: 'Upgrade cchub on every machine (git pull, build, restart)' },
+  { command: 'upgrade', description: 'Upgrade cchub everywhere (git pull, build, restart) · /upgrade force' },
   { command: 'res', description: 'CPU, RAM and disk of every machine' },
   { command: 'compact', description: 'Compact this session\'s context: /compact [focus]' },
   { command: 'screen', description: 'Terminal screen of this session [lines]' },
@@ -132,6 +132,7 @@ In the General topic:
   /usage — Claude plan usage (5h session, week) on every machine — works in any topic
   /res — CPU, RAM, swap and disk use of every machine — works in any topic
   /upgrade — upgrade cchub on every machine (git pull, build, restart the daemon; sessions keep running)
+  /upgrade force — same, but a checkout with local changes or on another branch is stashed and switched to master
     (also runs by itself every hour on machines with no busy session; telegram.autoUpdate in config.json = minutes, 0 = off)
   /libsync — pull the shared library on every machine
   /projects — registered projects (all machines)
@@ -887,8 +888,9 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
     if (updating) return ctx.reply('⏳ An upgrade is already running.');
     updating = true;
     try {
-      await ctx.reply(`⏳ Upgrading cchub on ${nodes().map((n) => n.machine).join(', ')}: git pull, build, restart. Claude sessions keep running…`);
-      const results = await fleet.updateAll();
+      const force = /^force$/i.test(String(ctx.match ?? '').trim());
+      await ctx.reply(`⏳ Upgrading cchub on ${nodes().map((n) => n.machine).join(', ')}: git pull, build, restart${force ? ' (force: local changes stashed, back to master)' : ''}. Claude sessions keep running…`);
+      const results = await fleet.updateAll({ force });
       const local = results.find((r) => r.machine === fleet.localMachine);
       const restart = !!local && !local.error && !!local.commits?.length;
       await replyLong(ctx, results.map(formatUpdate).join('\n\n') + (restart ? `\n\n🔄 ${fleet.localMachine} (this bot) restarts now; back in a few seconds.` : ''));

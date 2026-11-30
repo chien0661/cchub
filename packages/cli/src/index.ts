@@ -586,9 +586,10 @@ hb.command('machines').alias('ls').description('Machines and whether they are co
   }
 }));
 
-program.command('upgrade').description('Upgrade cchub on every machine of the fleet (git pull, build, restart daemons)').action(act(async () => {
+program.command('upgrade').description('Upgrade cchub on every machine of the fleet (git pull, build, restart daemons)')
+  .option('-f, --force', 'stash local changes and switch to master where needed').action(act(async (o: { force?: boolean }) => {
   console.log(c.dim('git pull + build on every machine, this can take a few minutes…'));
-  const list = await d.api<any[]>('POST', '/api/upgrade');
+  const list = await d.api<any[]>('POST', '/api/upgrade', { force: !!o.force });
   const { formatUpdate } = await import('@cchub/daemon/dist/selfupdate.js' as any);
   console.log(list.map(formatUpdate).join('\n\n'));
 }));
