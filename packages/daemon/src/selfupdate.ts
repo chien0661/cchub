@@ -1,0 +1,97 @@
+/**
+ * Update cchub itself: git pull (fast-forward only) in the checkout the daemon runs from, npm install when
+ * dependencies changed, build, then restart the daemon. A failed build rolls the checkout back and rebuilds,
+ * so the machine keeps running the old version. Claude sessions (tmux) are not touched.
+ */
+import { execFile, spawn } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { paths } from '@cchub/core';
+
+export interface UpdateResult {
+  machine?: string;
+  from?: string;
+  to?: string;
+  /** New commits (one line each, newest first, at most 10). */
+  commits?: string[];
+  installed?: boolean;
+  restarting?: boolean;
+  error?: string;
+}
+
+/** Checkout root: packages/daemon/dist/selfupdate.js -> ../../.. */
+export const repoRoot = () => path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
+
+function run(cmd: string, args: string[], cwd: string, timeoutMs: number): Promise<string> {
+  return new Promise((resolve, reject) => {
+    execFile(cmd, args, { cwd, timeout: timeoutMs, maxBuffer: 16 << 20, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } }, (err, stdout, stderr) => {
+      if (err) {
+        const tail = `${stdout}\n${stderr}`.trim().split('\n').slice(-8).join('\n');
+        reject(new Error(`${cmd} ${args.join(' ')} failed${tail ? `:\n${tail}` : ''}`));
+      } else resolve(String(stdout).trim());
+    });
+  });
+}
+
+const npm = () => (process.platform === 'win32' ? 'npm.cmd' : 'npm');
+
+export async function selfUpdate(opts: { root?: string; restart?: boolean } = {}): Promise<UpdateResult> {
+  const root = opts.root ?? repoRoot();
+  const git = (...a: string[]) => run('git', a, root, 120_000);
+  try {
+    if (!fs.existsSync(path.join(root, '.git'))) throw new Error(`${root} is not a git checkout; update it by hand`);
+    const branch = await git('rev-parse', '--abbrev-ref', 'HEAD');
+    if (branch === 'HEAD') throw new Error('the checkout is on a detached HEAD; check out master first');
+    const dirty = await git('status', '--porcelain', '--untracked-files=no');
+    if (dirty) throw new Error(`local changes in ${root}, not pulling:\n${dirty.split('\n').slice(0, 5).join('\n')}`);
+    const from = await git('rev-parse', '--short', 'HEAD');
+    await git('pull', '--ff-only', '--quiet');
+    const to = await git('rev-parse', '--short', 'HEAD');
+    if (from === to) return { from, to, commits: [] };
+    const commits = (await git('log', '--format=%h %s', '-n', '10', `${from}..${to}`)).split('\n').filter(Boolean);
+    const changed = (await git('diff', '--name-only', from, to)).split('\n');
+    const installed = changed.some((f) => /(^|\/)package(-lock)?\.json$/.test(f));
+    try {
+      if (installed) await run(npm(), ['install', '--no-audit', '--no-fund'], root, 15 * 60_000);
+      await run(npm(), ['run', 'build'], root, 10 * 60_000);
+    } catch (e: any) {
+      // keep the machine on a version that builds
+      await git('reset', '--hard', from).catch(() => {});
+      await run(npm(), ['run', 'build'], root, 10 * 60_000).catch(() => {});
+      throw new Error(`build of ${to} failed, rolled back to ${from}: ${e.message}`);
+    }
+    const r: UpdateResult = { from, to, commits, installed, restarting: opts.restart !== false };
+    if (r.restarting) scheduleRestart();
+    return r;
+  } catch (e: any) {
+    return { error: e.message };
+  }
+}
+
+/**
+ * Restart the daemon shortly (so the current reply still goes out). Under systemd (Restart=on-failure) a
+ * non-zero exit is enough; a detached daemon starts its replacement first, which waits for the port.
+ */
+export function scheduleRestart(delayMs = 1500): void {
+  setTimeout(() => {
+    if (process.env.INVOCATION_ID) process.exit(75);
+    const log = fs.openSync(path.join(paths.home, 'daemon.log'), 'a');
+    spawn('sh', ['-c', `sleep 2; exec "${process.execPath}" "${process.argv[1]}"`], { detached: true, stdio: ['ignore', log, log], env: process.env }).unref();
+    process.exit(0);
+  }, delayMs).unref();
+}
+
+/** One block per machine, short lines for a phone. */
+export function formatUpdate(r: UpdateResult): string {
+  const name = r.machine ?? 'this machine';
+  if (r.error) return `❌ ${name}: ${r.error}`;
+  if (!r.commits?.length) return `✔ ${name}: up to date (${r.to})`;
+  return [
+    `✅ ${name}: ${r.from} → ${r.to} (${r.commits.length}${r.commits.length >= 10 ? '+' : ''} commit(s))${r.installed ? ' · dependencies installed' : ''}${r.restarting ? ' · restarting' : ''}`,
+    ...r.commits.slice(0, 5).map((c) => `  • ${c.length > 70 ? `${c.slice(0, 69)}…` : c}`),
+  ].join('\n');
+}
+
+/** Shown in Telegram after the hub restarted itself. */
+export const noticeFile = () => path.join(paths.home, 'update-notice.json');
