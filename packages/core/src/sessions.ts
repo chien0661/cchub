@@ -384,6 +384,8 @@ export function writeBridgeSettings(cfg: HubConfig): string {
     hooks: [{ type: 'command', command: process.execPath, args: [hookScriptFile(), event, String(timeout)], timeout: timeout + 2 }],
   }];
   const settings = {
+    // bypass mode is only used when chosen for a session (/mode bypass); its one-time warning would block a headless start
+    skipDangerousModePermissionPrompt: true,
     permissions: { allow: [`Bash(${sendScriptFile()}:*)`, `Bash(${sendScriptFile()})`, 'Bash(~/.cchub/bin/send-to-telegram:*)', 'mcp__agent-bridge__*'] },
     hooks: {
       SessionStart: hook('SessionStart', 5),

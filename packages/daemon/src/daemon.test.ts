@@ -67,6 +67,20 @@ describe('SessionManager.hook', () => {
     expect(m.get('bb2').lostAt).toBeTruthy();
   });
 
+  it('accepts Claude\'s bypass warning only for sessions set to bypass mode, once per 10 s', () => {
+    const m = manager([]);
+    const screen = 'WARNING: Claude Code running in Bypass Permissions mode\n  ❯ No, exit\n    Yes, I accept\n  Enter to confirm · Esc to cancel';
+    const keys: [string, string[]][] = [];
+    (m as any).tmux.windows = () => new Map([['p:by1', { dead: false }], ['p:no1', { dead: false }]]);
+    (m as any).tmux.capture = () => screen;
+    (m as any).tmux.sendKeys = (t: string, ...k: string[]) => { keys.push([t, k]); };
+    m['sessions'].set('by1', { id: 'by1', project: 'p', title: 't', cwd: '/tmp', target: '=p:by1', status: 'starting', permissionMode: 'bypassPermissions', createdAt: '', updatedAt: '' });
+    m['sessions'].set('no1', { id: 'no1', project: 'p', title: 't', cwd: '/tmp', target: '=p:no1', status: 'starting', createdAt: '', updatedAt: '' });
+    m.reconcile();
+    m.reconcile(); // still on screen right after: not pressed twice
+    expect(keys).toEqual([['=p:by1', ['Down', 'Enter']]]);
+  });
+
   it('ignores hooks from sessions it does not own', async () => {
     const m = manager([]);
     expect(await m.hook('Stop', 'zzz', { last_assistant_message: 'x' })).toEqual({});

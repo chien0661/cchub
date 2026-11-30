@@ -82,6 +82,7 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
   readonly bridge: BridgeWatcher;
   /** Duplicate-conversation scan period (reconcile runs every 5 s). */
   dupEveryMs = 30_000;
+  private readonly bypassAnswered = new Map<string, number>();
   private lastDupScan = Date.now(); // the constructor's reconcile must not scan before anyone listens
   private dupSeen = new Set<string>();
   /** Sessions of the same projects on other machines (pushed by the hub), by project. */
@@ -489,6 +490,14 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
       // Before SessionStart fires Claude may sit on the folder-trust dialog (default answer: No).
       if (s.status === 'starting' || (s.status === 'waiting' && s.waitingFor === TRUST_MSG)) {
         const screen = this.tmux.capture(s.target, 40);
+        // Claude's one-time "Bypass Permissions mode" warning (default answer: No, exit). The user chose bypass for this
+        // session (/mode bypass, /new mode=…), so accept it; at most once per 10 s per window.
+        if (s.status === 'starting' && s.permissionMode === 'bypassPermissions' && BYPASS_RE.test(screen) && Date.now() - (this.bypassAnswered.get(s.target) ?? 0) > 10_000) {
+          this.bypassAnswered.set(s.target, Date.now());
+          this.tmux.sendKeys(s.target, 'Down', 'Enter');
+          console.log(new Date().toISOString(), `accepted the bypass-permissions warning for ${s.id}`);
+          continue;
+        }
         if (TRUST_RE.test(screen)) {
           if (s.waitingFor !== TRUST_MSG) {
             this.update(s, { status: 'waiting', waitingFor: TRUST_MSG });
@@ -570,6 +579,7 @@ export function needsUser(type: string | undefined, message: unknown): boolean {
 
 export const TRUST_MSG = 'Claude asks whether to trust this folder';
 const TRUST_RE = /trust this folder/i;
+const BYPASS_RE = /Bypass Permissions mode[\s\S]*Yes, I accept/;
 
 export function describeTool(name: string, input: any): string {
   if (!input) return name;
