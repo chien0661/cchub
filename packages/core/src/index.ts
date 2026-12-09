@@ -12,3 +12,4 @@ export * from './bridge.js';
 export * from './net.js';
 export { run } from './exec.js';
 export * as claudeCli from './claudeCli.js';
+export * from './tasks.js';

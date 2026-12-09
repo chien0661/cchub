@@ -22,6 +22,7 @@ import { formatResources, type Resources } from './resources.js';
 import { reloadBlocker, reloadSession } from './reload.js';
 import { formatUpdate, noticeFile, scheduleRestart } from './selfupdate.js';
 import { autoUpdateRound } from './autoupdate.js';
+import { formatTaskDetail, formatTaskList, formatTaskSummary, parseTaskArgs, STATUS_ICON, taskIdOfCommand } from './taskview.js';
 import { MirrorCoalescer, peerLine, type BoardInfo, type PeerInfo } from './bridge.js';
 import { limiter, rewriteReply, worthRewriting } from './friendly.js';
 import { MAX_CAPTION, planDelivery, type DeliveryResult, type OutFile, type OutKind, type OutMessage } from './outbox.js';
@@ -102,6 +103,7 @@ export const BOT_COMMANDS = [
   { command: 'usage', description: 'Claude plan usage (5h / week)' },
   { command: 'upgrade', description: 'Upgrade cchub everywhere (git pull, build, restart) · /upgrade force' },
   { command: 'res', description: 'CPU, RAM and disk of every machine' },
+  { command: 'tasks', description: 'Tasks of this project (or all projects), grouped by status' },
   { command: 'projmode', description: 'Default permission mode for new sessions of this project' },
   { command: 'compact', description: 'Compact this session\'s context: /compact [focus]' },
   { command: 'screen', description: 'Terminal screen of this session [lines]' },
@@ -156,6 +158,7 @@ In General:
   /adopt — Claude sessions running in normal terminals; take one over so it runs here (and in tmux)
   /resume — restart an exited session   /kill — end it
   /mode [bypass|acceptEdits|auto|plan|default] — switch permission mode (restarts on the same conversation)
+  /tasks [project] [all|done|todo|<status>|bug|high] [by type|priority] — tasks grouped by status; tap an id to change status or start a session on it
   /projmode [mode|off] — default mode for new sessions of this project (also: /projmode machine:project mode)
   /reload — Claude quits and resumes the same conversation, loading skills/plugins/MCP again (when idle)
 Setup:
@@ -1170,6 +1173,41 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
         await runMenu(ctx, rest);
         return;
       }
+      if (kind === 'tl') { // project button of the /tasks summary
+        const t = taskTokens.get(rest);
+        await ctx.answerCallbackQuery();
+        if (!t) return ctx.reply('Expired — /tasks again.');
+        (ctx as any).match = `${t.machine}:${t.project}`;
+        return handlers.get('tasks')!(ctx as any);
+      }
+      if (kind === 'tk') { // task detail buttons: s=<STATUS> | new | send
+        const t = taskTokens.get(id);
+        if (!t) return ctx.answerCallbackQuery({ text: 'Expired — open the task again' });
+        const node = fleet.node(t.machine);
+        if (action.startsWith('s=')) {
+          try {
+            const done = await node.setTaskStatus(t.project, t.id, action.slice(2));
+            await ctx.answerCallbackQuery({ text: `${t.id} → ${done.status}` });
+            return showTask(ctx, t, t.id);
+          } catch (e: any) { return ctx.answerCallbackQuery({ text: `❌ ${tooOld(e, t.machine)}`.slice(0, 190), show_alert: true }); }
+        }
+        const [task] = await node.tasks(t.project, t.id).catch(() => []);
+        const prompt = `/dev-task ${t.id}`;
+        if (action === 'new') {
+          await ctx.answerCallbackQuery({ text: 'Starting…' });
+          const created = await node.create(t.project, { title: `${t.id} ${task?.title ?? ''}`.trim().slice(0, 60), claudeArgs: modeArgs(t.machine, t.project) });
+          await node.send(created.id, prompt);
+          return ctx.reply(`⏳ Started ${created.id} on ${t.id}: it runs ${prompt} as soon as Claude is ready. Look for its topic.${created.warning ? `\n${created.warning}` : ''}`);
+        }
+        if (action === 'send') {
+          const here = inSession(ctx);
+          if (!here) return ctx.answerCallbackQuery({ text: 'Not a session topic' });
+          await node.send(here.id, prompt);
+          await ctx.answerCallbackQuery({ text: 'Sent' });
+          return ctx.reply(`📨 ${prompt} sent to ${here.id}.`);
+        }
+        return ctx.answerCallbackQuery();
+      }
       if (kind === 'pm') { // a /projmode button: "<machine>:<project>|<mode>"
         await ctx.answerCallbackQuery();
         const [key, mode] = [rest.slice(0, rest.lastIndexOf('|')), rest.slice(rest.lastIndexOf('|') + 1)];
@@ -1283,6 +1321,78 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
     } catch (e: any) {
       await ctx.reply(`❌ ${e.message}`);
     }
+  });
+
+  // ---------- /tasks: the project's docs/tasks, grouped; tap an id for details, status and sessions ----------
+  /** Project last listed per topic, so /t_task_012 knows where to look outside a session topic. */
+  const taskContext = new Map<number, { machine: string; project: string }>();
+  /** Button tokens -> task (callback data is limited to 64 bytes). */
+  const taskTokens = new Map<string, { machine: string; project: string; id: string }>();
+  const taskToken = (machine: string, project: string, id: string) => {
+    const t = crypto.randomBytes(4).toString('hex');
+    taskTokens.set(t, { machine, project, id });
+    if (taskTokens.size > 500) taskTokens.delete(taskTokens.keys().next().value!);
+    return t;
+  };
+  const threadOf = (ctx: Context) => ctx.msg?.message_thread_id ?? 0;
+  const projectLabel = (machine: string, project: string) => `${project}${multi() ? ` (${machine})` : ''}`;
+  const tooOld = (e: any, machine: string) => /unknown method/.test(e?.message ?? '') ? `cchub on ${machine} is too old for tasks — it updates itself within the hour, or /upgrade` : e?.message;
+
+  cmd('tasks', async (ctx) => {
+    const words = String(ctx.match ?? '').trim().split(/\s+/).filter(Boolean);
+    const here = inSession(ctx);
+    let target: { machine: string; project: string } | undefined;
+    const projects = await allProjects();
+    const first = words[0];
+    if (first) {
+      const [m, p] = first.includes(':') ? first.split(':', 2) : [undefined, first];
+      const hits = projects.filter((g) => (!m || g.node.machine === m) && g.projects.some((x) => x.name === p));
+      if (hits.length === 1) { target = { machine: hits[0].node.machine, project: p }; words.shift(); }
+      else if (hits.length > 1) return ctx.reply(`"${p}" exists on ${hits.map((g) => g.node.machine).join(', ')}. Use /tasks <machine>:${p}`);
+    }
+    if (!target && here) target = { machine: here.machine, project: here.project };
+    const { filter, group } = parseTaskArgs(words);
+    if (!target) { // General: one line per project
+      const rows: { label: string; tasks: any[]; machine: string; project: string }[] = [];
+      await Promise.all(projects.flatMap((g) => g.projects.map(async (p) => {
+        try { rows.push({ label: projectLabel(g.node.machine, p.name), tasks: await g.node.tasks(p.name), machine: g.node.machine, project: p.name }); }
+        catch (e: any) { rows.push({ label: `${projectLabel(g.node.machine, p.name)} ⚠ ${tooOld(e, g.node.machine)}`, tasks: [], machine: g.node.machine, project: p.name }); }
+      })));
+      rows.sort((a, b) => a.label.localeCompare(b.label));
+      const kb = new InlineKeyboard();
+      rows.filter((r) => r.tasks.length).forEach((r, i) => { kb.text(`📋 ${r.label}`, `tl:${taskToken(r.machine, r.project, '')}`); if (i % 2) kb.row(); });
+      return ctx.reply(formatTaskSummary(rows), { reply_markup: kb });
+    }
+    const node = fleet.node(target.machine);
+    let tasks;
+    try { tasks = await node.tasks(target.project); } catch (e: any) { return ctx.reply(`❌ ${tooOld(e, target.machine)}`); }
+    taskContext.set(threadOf(ctx), target);
+    const text = formatTaskList(projectLabel(target.machine, target.project), tasks, node.sessions().filter((x) => x.project === target!.project), filter, group);
+    return replyLong(ctx, text);
+  });
+
+  async function showTask(ctx: Context, where: { machine: string; project: string }, id: string) {
+    const node = fleet.node(where.machine);
+    let t;
+    try { [t] = await node.tasks(where.project, id); } catch (e: any) { return ctx.reply(`❌ ${tooOld(e, where.machine)}`); }
+    if (!t) return ctx.reply(`❌ ${id} not found in ${where.project}. /tasks`);
+    const tok = taskToken(where.machine, where.project, id);
+    const kb = new InlineKeyboard();
+    const statuses = ['IN_PROGRESS', 'IN_REVIEW', 'IN_TESTING', 'BLOCKED', 'TODO', 'DONE'].filter((x) => x !== t.status);
+    statuses.forEach((st, i) => { kb.text(`${STATUS_ICON[st]} ${st.replace('IN_', '').toLowerCase()}`, `tk:${tok}:s=${st}`); if (i === 2) kb.row(); });
+    kb.row().text('▶ New session on it', `tk:${tok}:new`);
+    const here = inSession(ctx);
+    if (here && here.machine === where.machine && here.project === where.project && here.status !== 'exited') kb.text('📨 Give to this session', `tk:${tok}:send`);
+    return ctx.reply(formatTaskDetail(projectLabel(where.machine, where.project), t, node.sessions().filter((x) => x.project === where.project)), { reply_markup: kb });
+  }
+
+  bot.hears(/^\/t_(task|bug|debt)_\d{3,}/i, async (ctx) => {
+    const id = taskIdOfCommand(ctx.message?.text ?? '');
+    if (!id) return;
+    const here = inSession(ctx);
+    const where = here ? { machine: here.machine, project: here.project } : taskContext.get(threadOf(ctx));
+    if (!where) return ctx.reply('Which project? List it first: /tasks <project>');
+    return showTask(ctx, where, id);
   });
 
   bot.on('message:text', async (ctx) => {

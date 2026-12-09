@@ -1,6 +1,6 @@
 # Task Tracking Dashboard
 
-**Last Updated**: 2026-12-09 13:04:22 (auto-generated)
+**Last Updated**: 2026-12-09 13:09:49 (auto-generated)
 
 > **⚠️ Note**: This file is auto-generated. Do not edit manually.
 > To update task status, use: `/task-status TASK-ID STATUS`
@@ -12,16 +12,16 @@
 
 | Metric | Count |
 |--------|-------|
-| **Total Tasks** | 3 |
-| **DONE** | 3 |
+| **Total Tasks** | 4 |
+| **DONE** | 4 |
 
 ### By Priority
 
-- **High**: 3 tasks
+- **High**: 4 tasks
 
 ### By Agent
 
-- **Claude**: 1 tasks (TASK-003)
+- **Claude**: 2 tasks (TASK-003, TASK-004)
 - **Unassigned**: 2 tasks (TASK-001, TASK-002)
 
 ---
@@ -35,6 +35,9 @@
 ### Recently Completed (Last 7 Days)
 
 - **[TASK-003](tasks/TASK-003/task.md)** - Less friction from the phone (answers, modes, blocks, bridge)
+  - **Completed**: 2026-12-09
+
+- **[TASK-004](tasks/TASK-004/task.md)** - /tasks — list and manage project tasks from Telegram
   - **Completed**: 2026-12-09
 
 
