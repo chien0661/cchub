@@ -386,12 +386,12 @@ describe.skipIf(!have)('agent-bridge remote peers (needs the library dev clone: 
     } finally { s.close(); }
   });
 
-  it('starts over stdio as 1.3.2, lists remote peers, and sends to them without a "no peer" warning', async () => {
+  it('starts over stdio as 1.3.3, lists remote peers, and sends to them without a "no peer" warning', async () => {
     const dir = path.join(tmp('cchub-ab-'), '.agent-bridge');
     const s = new Srv('aa11', dir);
     try {
       const init = await s.rpc('initialize', { protocolVersion: '2024-11-05' });
-      expect(init.result.serverInfo.version).toBe('1.3.2');
+      expect(init.result.serverInfo.version).toBe('1.3.3');
       // no remote-peers.json: as before
       expect(await s.call('list_peers')).not.toContain('remote');
       expect(await s.call('send_message', { to: 'claude-zz99', body: 'x', wake: false })).toContain('no peer named "claude-zz99"');
