@@ -373,12 +373,25 @@ class Srv {
 }
 
 describe.skipIf(!have)('agent-bridge remote peers (needs the library dev clone: set CCHUB_BRIDGE_SERVER)', () => {
-  it('starts over stdio as 1.3.0, lists remote peers, and sends to them without a "no peer" warning', async () => {
+  it('takes over its name from a stale peer file whose pid now belongs to another program (after a reboot)', async () => {
+    const dir = path.join(tmp('cchub-ab-'), '.agent-bridge');
+    fs.mkdirSync(path.join(dir, 'peers'), { recursive: true });
+    // pid of this test process: alive, but last seen days ago
+    fs.writeFileSync(path.join(dir, 'peers', 'claude-st41.json'), JSON.stringify({ name: 'claude-st41', pid: process.pid, last_seen: '2026-01-01T00:00:00.000Z' }));
+    const s = new Srv('st41', dir);
+    try {
+      const init = await s.rpc('initialize', { protocolVersion: '2024-11-05' });
+      expect(init.result).toBeTruthy();
+      expect(await s.call('list_peers')).toMatch(/claude-st41 \(me\)/);
+    } finally { s.close(); }
+  });
+
+  it('starts over stdio as 1.3.1, lists remote peers, and sends to them without a "no peer" warning', async () => {
     const dir = path.join(tmp('cchub-ab-'), '.agent-bridge');
     const s = new Srv('aa11', dir);
     try {
       const init = await s.rpc('initialize', { protocolVersion: '2024-11-05' });
-      expect(init.result.serverInfo.version).toBe('1.3.0');
+      expect(init.result.serverInfo.version).toBe('1.3.1');
       // no remote-peers.json: as before
       expect(await s.call('list_peers')).not.toContain('remote');
       expect(await s.call('send_message', { to: 'claude-zz99', body: 'x', wake: false })).toContain('no peer named "claude-zz99"');

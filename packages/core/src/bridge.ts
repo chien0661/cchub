@@ -159,6 +159,8 @@ export function readPeers(root: string): BridgePeer[] {
     if (!p?.name) continue;
     let alive = false;
     if (p.pid) try { process.kill(p.pid, 0); alive = true; } catch (e: any) { alive = e.code === 'EPERM'; }
+    // same rule as agent-bridge: no heartbeat for 3 min = dead, even if the pid now belongs to another program
+    if (alive && p.last_seen && Date.now() - Date.parse(p.last_seen) > 3 * 60_000) alive = false;
     out.push({ name: p.name, role: p.role, label: p.label, pid: p.pid, alive, lastSeen: p.last_seen });
   }
   return out;
