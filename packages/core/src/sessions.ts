@@ -326,9 +326,18 @@ if (!req.files.length && !req.text) { console.error(USAGE); process.exit(2); }
 `;
 
 /** Appended to Claude's system prompt in CCHub sessions: Telegram part (when reachable) and the peer-session part (agent-bridge). */
-export function sessionSystemPrompt(o: { telegram?: boolean; bridge?: boolean; title?: string } = {}): string {
+export function sessionSystemPrompt(o: { telegram?: boolean; bridge?: boolean; title?: string; tasks?: boolean } = {}): string {
   const { telegram = true, bridge = false } = o;
-  return [telegram && telegramPrompt(), bridge && bridgePrompt(o.title)].filter(Boolean).join('\n\n');
+  return [telegram && telegramPrompt(), bridge && bridgePrompt(o.title), o.tasks && TASKS_PROMPT].filter(Boolean).join('\n\n');
+}
+
+/** For projects with cw-core: use its task workflow and agents. Kept short (paid in every session). */
+const TASKS_PROMPT = `# Task workflow (cw-core)
+For feature, bug or refactor work bigger than a quick edit, track it as a task in docs/tasks/<ID> and use the cw-core skills: task-create → task-plan → dev-task → review-code → test-task, with task-status on each change. Delegate to the cw-core agents (cw-core:code-implementation, cw-core:code-review, cw-core:test, cw-core:documentation) instead of general-purpose for those roles. Quick questions and small edits need no task.`;
+
+/** True when the project enables cw-core from the cchub library. */
+export function usesTaskWorkflow(cwd: string): boolean {
+  return bypassPluginDirs(cwd).some((d) => path.basename(d) === 'cw-core');
 }
 
 /** Kept short: every token is paid in every session. */
@@ -507,7 +516,7 @@ export function launchSession(cfg: HubConfig, tmux: Tmux, projectName: string, o
     ...(mcpFile && cfg.bridgeMaxTurns ? { BRIDGE_MAX_TURNS: String(cfg.bridgeMaxTurns) } : {}),
   };
   const telegram = !!(cfg.telegram.token || cfg.link);
-  const prompt = sessionSystemPrompt({ telegram, bridge: !!mcpFile, title });
+  const prompt = sessionSystemPrompt({ telegram, bridge: !!mcpFile, title, tasks: usesTaskWorkflow(cwd) });
   const bypass = permissionModeOf(opts.claudeArgs) === 'bypassPermissions';
   const settingsArgs = bypass
     ? ['--setting-sources', 'user', '--settings', bypassSettings(settingsFile, cwd, id), ...bypassPluginDirs(cwd).flatMap((d) => ['--plugin-dir', d])]

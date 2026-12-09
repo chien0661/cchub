@@ -259,3 +259,19 @@ describe('library sync between machines', () => {
     expect(hub.libraryPull().changed).toBe(false);
   });
 });
+
+describe('skill/agent frontmatter', () => {
+  it('adds a description to known skills and agents, user-only for outward ones, and leaves others alone', () => {
+    const dev = hub.addFrontmatter('skills/dev-task/SKILL.md', '# /dev-task\n');
+    expect(dev).toMatch(/^---\nname: dev-task\ndescription: "Implement a task/);
+    expect(dev).not.toContain('disable-model-invocation');
+    expect(hub.addFrontmatter('skills\\commit-push-pr\\SKILL.md', '# x\n')).toContain('disable-model-invocation: true');
+    expect(hub.addFrontmatter('agents/test.md', '# Test Agent\n')).toMatch(/^---\nname: test\ndescription: ".*instead of general-purpose/);
+    expect(hub.addFrontmatter('agents/test.md', '---\nname: x\n---\nbody')).toBe('---\nname: x\n---\nbody');
+    expect(hub.addFrontmatter('skills/unknown/SKILL.md', '# u')).toBe('# u');
+  });
+  it('adds the task workflow prompt only when asked', () => {
+    expect(hub.sessionSystemPrompt({ telegram: false, tasks: true })).toContain('cw-core:code-implementation');
+    expect(hub.sessionSystemPrompt({ telegram: false })).toBe('');
+  });
+});
