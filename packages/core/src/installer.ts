@@ -63,12 +63,24 @@ export function stripLegacyHooks(settings: any): number {
   return removed;
 }
 
+/**
+ * A rule the library now lists under `ask` (it used to be under `deny`) is taken out of the project's deny list:
+ * arrays are merged as a union, so the old deny entry would otherwise stay and win over the new ask rule.
+ */
+export function dropDenyMovedToAsk(merged: any, base: any): void {
+  const ask = new Set<string>(base?.permissions?.ask ?? []);
+  const deny = merged?.permissions?.deny;
+  if (!ask.size || !Array.isArray(deny)) return;
+  merged.permissions.deny = deny.filter((r: string) => !ask.has(r));
+}
+
 /** Merge shared settings.base.json into the project's .claude/settings.json (project values win). */
 export function syncProjectSettings(dir: string, plugins: string[]): { file: string; legacyHooksRemoved: number } {
   const file = path.join(dir, '.claude', 'settings.json');
   const project = readJson<any>(file, {});
   const base = readJson<any>(path.join(paths.shared, 'settings.base.json'), {});
   const merged = mergeSettings(base, project);
+  dropDenyMovedToAsk(merged, base);
   const legacyHooksRemoved = stripLegacyHooks(merged);
   merged.extraKnownMarketplaces = {
     ...(merged.extraKnownMarketplaces ?? {}),

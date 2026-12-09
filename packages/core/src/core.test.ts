@@ -134,6 +134,15 @@ describe('installer', () => {
   });
 });
 
+describe('settings merge', () => {
+  it('drops a project deny rule the library moved to ask, keeps the others', () => {
+    const base = { permissions: { ask: ['Bash(curl:*)'], deny: ['Bash(rm -rf:*)'] } };
+    const merged = hub.mergeSettings(base, { permissions: { deny: ['Bash(rm -rf:*)', 'Bash(curl:*)', 'Bash(my-own:*)'] } });
+    hub.dropDenyMovedToAsk(merged, base);
+    expect(merged.permissions).toEqual({ ask: ['Bash(curl:*)'], deny: ['Bash(rm -rf:*)', 'Bash(my-own:*)'] });
+  });
+});
+
 describe('migrator', () => {
   function legacyCopy(t: string, version: string): string {
     const parent = path.join(tmp, 'acme');
