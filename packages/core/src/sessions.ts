@@ -7,8 +7,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { paths } from './paths.js';
-import { isDir, readJson, writeJson } from './fsutil.js';
+import { MARKETPLACE_NAME, paths } from './paths.js';
+import { isDir, mergeSettings, readJson, writeJson } from './fsutil.js';
 import { run } from './exec.js';
 import { findProject, listProjects } from './registry.js';
 import { questionTimeout, type HubConfig } from './config.js';
@@ -41,6 +41,47 @@ export interface Session {
 
 const sessionsFile = () => path.join(paths.home, 'sessions.json');
 export const bridgeSettingsFile = () => path.join(paths.home, 'bridge-settings.json');
+/** Per-session settings of bypass sessions (see bypassSettings). */
+export const bypassSettingsDir = () => path.join(paths.home, 'bypass-settings');
+const isCchubSettings = (a: string) => a === bridgeSettingsFile() || a.startsWith(bypassSettingsDir() + path.sep);
+
+/**
+ * bypassPermissions should mean "no blocks", but Claude still applies permissions.deny (and ask) from every
+ * settings file. For a bypass session the project's settings files are therefore not loaded as such
+ * (--setting-sources user); this one file carries them instead, without deny/ask, merged with cchub's own
+ * bridge settings (hooks). Plugins, hooks, env and allow rules of the project stay as they were.
+ */
+export function bypassSettings(bridgeFile: string, cwd: string, id: string): string {
+  let merged: any = {};
+  for (const f of [path.join(cwd, '.claude', 'settings.json'), path.join(cwd, '.claude', 'settings.local.json'), bridgeFile]) {
+    merged = mergeSettings(merged, readJson<any>(f, {}));
+  }
+  if (merged.permissions) {
+    delete merged.permissions.deny;
+    delete merged.permissions.ask;
+    delete merged.permissions.defaultMode; // the session's --permission-mode decides
+  }
+  // library plugins come as --plugin-dir (bypassPluginDirs); listing them here too could load them twice
+  if (merged.enabledPlugins) for (const k of Object.keys(merged.enabledPlugins)) if (k.endsWith(`@${MARKETPLACE_NAME}`)) delete merged.enabledPlugins[k];
+  const file = path.join(bypassSettingsDir(), `${id.replace(/[^\w-]/g, '_')}.json`);
+  fs.mkdirSync(bypassSettingsDir(), { recursive: true });
+  writeJson(file, merged);
+  return file;
+}
+
+/**
+ * Library plugins the project enables (name@<marketplace> in its settings). Without the project setting source
+ * Claude does not load them, so a bypass session gets them as --plugin-dir.
+ */
+export function bypassPluginDirs(cwd: string): string[] {
+  const enabled: Record<string, boolean> = {};
+  for (const f of [path.join(cwd, '.claude', 'settings.json'), path.join(cwd, '.claude', 'settings.local.json')]) {
+    Object.assign(enabled, readJson<any>(f, {}).enabledPlugins ?? {});
+  }
+  return Object.entries(enabled).filter(([k, on]) => on && k.endsWith(`@${MARKETPLACE_NAME}`))
+    .map(([k]) => path.join(paths.plugins, k.slice(0, k.lastIndexOf('@'))))
+    .filter((d) => isDir(d));
+}
 
 export function loadSessions(): Session[] {
   return readJson<{ sessions: Session[] }>(sessionsFile(), { sessions: [] }).sessions;
@@ -466,7 +507,11 @@ export function launchSession(cfg: HubConfig, tmux: Tmux, projectName: string, o
   };
   const telegram = !!(cfg.telegram.token || cfg.link);
   const prompt = sessionSystemPrompt({ telegram, bridge: !!mcpFile, title });
-  const cmd = [cfg.claudeCommand, '--settings', settingsFile, ...(mcpFile ? [`--mcp-config=${mcpFile}`] : []), ...(prompt ? ['--append-system-prompt', prompt] : []), ...(opts.resume ? ['--resume', opts.resume] : opts.continueLast ? ['--continue'] : []), ...(opts.claudeArgs ?? [])];
+  const bypass = permissionModeOf(opts.claudeArgs) === 'bypassPermissions';
+  const settingsArgs = bypass
+    ? ['--setting-sources', 'user', '--settings', bypassSettings(settingsFile, cwd, id), ...bypassPluginDirs(cwd).flatMap((d) => ['--plugin-dir', d])]
+    : ['--settings', settingsFile];
+  const cmd = [cfg.claudeCommand, ...settingsArgs, ...(mcpFile ? [`--mcp-config=${mcpFile}`] : []), ...(prompt ? ['--append-system-prompt', prompt] : []), ...(opts.resume ? ['--resume', opts.resume] : opts.continueLast ? ['--continue'] : []), ...(opts.claudeArgs ?? [])];
   const tSession = tmuxName(project.name);
   const window = `s-${id}`; // non-numeric so tmux never reads it as a window index
   tmux.newWindow(tSession, window, cwd, env, cmd);
@@ -580,7 +625,7 @@ export function claudeProcesses(): ClaudeProcess[] {
     out.push({
       pid: info.pid, sessionId: info.sessionId, cwd: info.cwd, status: info.status, name: info.name, kind: info.kind,
       startedAt: info.startedAt ? new Date(info.startedAt).toISOString() : undefined, args: keepClaudeArgs(argv.slice(1)),
-      viaCchub: argv.some((a) => a === bridgeSettingsFile()), cchubId: cchubEnv(info.pid),
+      viaCchub: argv.some(isCchubSettings), cchubId: cchubEnv(info.pid),
     });
   }
   return out.sort((a, b) => (b.startedAt ?? '').localeCompare(a.startedAt ?? ''));

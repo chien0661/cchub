@@ -143,6 +143,22 @@ describe('settings merge', () => {
   });
 });
 
+describe('bypass settings', () => {
+  it('carries the project settings without deny/ask, merged with the bridge hooks', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cchub-bp-'));
+    fs.mkdirSync(path.join(dir, '.claude'));
+    fs.writeFileSync(path.join(dir, '.claude/settings.json'), JSON.stringify({ permissions: { allow: ['Bash(ls:*)'], ask: ['Bash(curl:*)'], deny: ['Bash(rm -rf:*)'], defaultMode: 'default' }, enabledPlugins: { 'cw-core@x': true, 'cw-memory@cchub': true }, hooks: { Stop: [{ hooks: [{ type: 'command', command: 'a' }] }] } }));
+    fs.writeFileSync(path.join(dir, '.claude/settings.local.json'), JSON.stringify({ permissions: { deny: ['Read(./.env)'] }, env: { A: '1' } }));
+    const bridge = path.join(dir, 'bridge.json');
+    fs.writeFileSync(bridge, JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: 'command', command: 'b' }] }] } }));
+    const out = JSON.parse(fs.readFileSync(hub.bypassSettings(bridge, dir, 'ab12'), 'utf8'));
+    expect(out.permissions).toEqual({ allow: ['Bash(ls:*)'] });
+    expect(out.enabledPlugins).toEqual({ 'cw-core@x': true });
+    expect(out.env).toEqual({ A: '1' });
+    expect(out.hooks.Stop.map((h: any) => h.hooks[0].command)).toEqual(['a', 'b']);
+  });
+});
+
 describe('migrator', () => {
   function legacyCopy(t: string, version: string): string {
     const parent = path.join(tmp, 'acme');
