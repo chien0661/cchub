@@ -73,13 +73,13 @@ export class Tmux {
   }
 
   /** Live windows as "session:window" -> pane pid / dead flag. */
-  windows(): Map<string, { dead: boolean; command: string }> {
-    const r = this.run('list-windows', '-a', '-F', '#{session_name}:#{window_name}\t#{pane_dead}\t#{pane_current_command}');
-    const out = new Map<string, { dead: boolean; command: string }>();
+  windows(): Map<string, { dead: boolean; command: string; pid?: number }> {
+    const r = this.run('list-windows', '-a', '-F', '#{session_name}:#{window_name}\t#{pane_dead}\t#{pane_current_command}\t#{pane_pid}');
+    const out = new Map<string, { dead: boolean; command: string; pid?: number }>();
     if (r.code !== 0) return out; // no server running
     for (const line of r.stdout.split('\n').filter(Boolean)) {
-      const [t, dead, cmd] = line.split('\t');
-      out.set(t, { dead: dead === '1', command: cmd });
+      const [t, dead, cmd, pid] = line.split('\t');
+      out.set(t, { dead: dead === '1', command: cmd, pid: Number(pid) || undefined });
     }
     return out;
   }

@@ -24,7 +24,7 @@ async function main() {
 
   if (cfg.link?.url) {
     // Node of a remote hub: the hub runs the Telegram bot for us.
-    link = startLink({ url: cfg.link.url, token: cfg.link.token, machine: cfg.machine, permissionTimeout: cfg.telegram.permissionTimeout }, mgr, log);
+    link = startLink({ url: cfg.link.url, token: cfg.link.token, machine: cfg.machine, permissionTimeout: cfg.telegram.permissionTimeout, questionTimeout: cfg.telegram.questionTimeout }, mgr, log);
     if (cfg.telegram.token) log('telegram: not started here, this machine is a node of', cfg.link.url);
   } else {
     fleet.attachLocal(mgr);

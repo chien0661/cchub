@@ -497,7 +497,7 @@ tg.command('deny <userId>').description('Remove a user id').action(act(async (id
 
 tg.command('timeout <seconds>').description('How long to wait for Allow/Deny before asking in the terminal').action(act(async (sec: string) => {
   const cfg = hub.loadConfig();
-  cfg.telegram.permissionTimeout = Math.max(10, Number(sec) || 300);
+  cfg.telegram.permissionTimeout = Math.max(10, Number(sec) || 86_400);
   hub.saveConfig(cfg);
   console.log(`permission timeout ${cfg.telegram.permissionTimeout}s (applies to new sessions)`);
   await restartIfRunning();

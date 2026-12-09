@@ -4,7 +4,7 @@
  * Without the hub everything keeps working locally (CLI, tmux; permissions fall back to the terminal).
  */
 import WebSocket from 'ws';
-import type { Session } from '@cchub/core';
+import { questionTimeout, type Session } from '@cchub/core';
 import type { PermissionDecision, SessionManager } from './manager.js';
 import { LocalNode, NODE_METHODS } from './nodes.js';
 import { Peer } from './rpc.js';
@@ -19,6 +19,7 @@ export interface LinkOptions {
   machine: string;
   /** Seconds the hub may take to answer a permission request (its Allow/Deny timeout). */
   permissionTimeout: number;
+  questionTimeout?: number;
 }
 
 export interface LinkHandle {
@@ -89,7 +90,7 @@ export function startLink(opts: LinkOptions, mgr: SessionManager, log: Log): Lin
   });
   mgr.permissionHandler = (s: Session, tool: string, input: any) => {
     if (!peer) return Promise.resolve(undefined);
-    return peer.call<PermissionDecision | null>('permission', [s.id, tool, input], (opts.permissionTimeout + 5) * 1000)
+    return peer.call<PermissionDecision | null>('permission', [s.id, tool, input], (questionTimeout({ telegram: { permissionTimeout: opts.permissionTimeout, questionTimeout: opts.questionTimeout } }) + 5) * 1000)
       .then((d) => d ?? undefined)
       .catch(() => undefined);
   };

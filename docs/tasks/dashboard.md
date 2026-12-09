@@ -1,6 +1,6 @@
 # Task Tracking Dashboard
 
-**Last Updated**: 2026-11-30 01:45:39 (auto-generated)
+**Last Updated**: 2026-12-09 13:04:22 (auto-generated)
 
 > **⚠️ Note**: This file is auto-generated. Do not edit manually.
 > To update task status, use: `/task-status TASK-ID STATUS`
@@ -12,15 +12,16 @@
 
 | Metric | Count |
 |--------|-------|
-| **Total Tasks** | 2 |
-| **DONE** | 2 |
+| **Total Tasks** | 3 |
+| **DONE** | 3 |
 
 ### By Priority
 
-- **High**: 2 tasks
+- **High**: 3 tasks
 
 ### By Agent
 
+- **Claude**: 1 tasks (TASK-003)
 - **Unassigned**: 2 tasks (TASK-001, TASK-002)
 
 ---
@@ -33,11 +34,8 @@
 
 ### Recently Completed (Last 7 Days)
 
-- **[TASK-001](tasks/TASK-001/task.md)** - Sessions in the hub talk to each other and split work
-  - **Completed**: 2026-11-26
-
-- **[TASK-002](tasks/TASK-002/task.md)** - Sessions on different machines exchange files
-  - **Completed**: 2026-11-30
+- **[TASK-003](tasks/TASK-003/task.md)** - Less friction from the phone (answers, modes, blocks, bridge)
+  - **Completed**: 2026-12-09
 
 
 ---

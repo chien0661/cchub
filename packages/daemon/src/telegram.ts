@@ -38,6 +38,8 @@ interface TgState {
   peers?: boolean;
   /** Session keys whose topic does not get the mirror. */
   quiet?: string[];
+  /** Default permission mode per project, "<machine>:<project>" -> mode, used when the bot starts a session. */
+  projectModes?: Record<string, string>;
   /** Session key -> lostAt already reported, so a kill is announced once (also across restarts). */
   lost?: Record<string, string>;
 }
@@ -100,6 +102,7 @@ export const BOT_COMMANDS = [
   { command: 'usage', description: 'Claude plan usage (5h / week)' },
   { command: 'upgrade', description: 'Upgrade cchub everywhere (git pull, build, restart) · /upgrade force' },
   { command: 'res', description: 'CPU, RAM and disk of every machine' },
+  { command: 'projmode', description: 'Default permission mode for new sessions of this project' },
   { command: 'compact', description: 'Compact this session\'s context: /compact [focus]' },
   { command: 'screen', description: 'Terminal screen of this session [lines]' },
   { command: 'status', description: 'State of this session' },
@@ -153,6 +156,7 @@ In General:
   /adopt — Claude sessions running in normal terminals; take one over so it runs here (and in tmux)
   /resume — restart an exited session   /kill — end it
   /mode [bypass|acceptEdits|auto|plan|default] — switch permission mode (restarts on the same conversation)
+  /projmode [mode|off] — default mode for new sessions of this project (also: /projmode machine:project mode)
   /reload — Claude quits and resumes the same conversation, loading skills/plugins/MCP again (when idle)
 Setup:
   /whoami — your Telegram user id
@@ -466,6 +470,21 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
       await sendToSession(s, `🟠 ${TRUST_MSG}.\n${s.cwd}`, { reply_markup: new InlineKeyboard().text('✅ Trust', `trust:${keyOf(s)}`).text('🛑 Kill', `kill:${keyOf(s)}`) });
       return;
     }
+    if (n.type === 'blocked') {
+      await ensureTopic(s);
+      const msg = String(n.message ?? '');
+      const src = /rule from ([^)\n]+)\)?$/.exec(msg)?.[1] ?? '';
+      const where = /shared project/.test(src) ? `.claude/settings.json of the project (cchub library: shared/settings.base.json)`
+        : /local project/.test(src) ? '.claude/settings.local.json of the project'
+        : /user/.test(src) ? '~/.claude/settings.json on that machine' : src;
+      await sendToSession(s, `⛔ Claude was blocked by a deny rule:\n${pre(msg)}\nDeny rules apply in every mode, bypass too. The rule is in ${where} (permissions.deny). Remove it there, or run the command yourself.`, { parse_mode: 'HTML' });
+      return;
+    }
+    if (n.type === 'bridge_down') {
+      await ensureTopic(s);
+      await sendToSession(s, `🔌 ${n.message}`, { reply_markup: new InlineKeyboard().text('🔄 Reload', 'm:reload') });
+      return;
+    }
     if (n.type === 'startup_dialog' || n.type === 'screen_dialog') {
       await ensureTopic(s);
       const head = n.type === 'startup_dialog' ? 'Claude is asking something before it starts' : 'Claude opened a dialog in the terminal';
@@ -520,6 +539,24 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
     }
   });
 
+  /**
+   * Remind about an open request (reply to its message) after 1 h, then every 4 h, until stop() is called.
+   * Answers wait up to a day, so a request seen once and forgotten would otherwise block the session silently.
+   */
+  function remindLater(s: FSession, messageId: () => number | undefined): () => void {
+    let timer: NodeJS.Timeout;
+    const tick = (delay: number) => {
+      timer = setTimeout(() => {
+        const id = messageId();
+        void sendToSession(s, '⏰ Claude is still waiting for your answer above.', id ? { reply_parameters: { message_id: id, allow_sending_without_reply: true } } : {});
+        tick(4 * 3600_000);
+      }, delay);
+      timer.unref();
+    };
+    tick(3600_000);
+    return () => clearTimeout(timer);
+  }
+
   // ---------- remote permission approvals ----------
   fleet.permissionHandler = (s, tool, input) => {
     if (!chatId() || !state.topics[keyOf(s)]) return Promise.resolve(undefined);
@@ -549,10 +586,12 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
         if (!st) return;
         questions.delete(id);
         clearTimeout(timer);
+        stopReminder();
         resolve(a);
         if (st.messageId) void safe('edit', () => bot.api.editMessageText(chatId()!, st.messageId!, `${text}\n\n${note}`));
       };
       const timer = setTimeout(() => finish(undefined, '⌛ No answer in time — asked in the terminal instead.'), Math.max(1000, deadline - Date.now()));
+      let stopReminder = () => {};
       const st: QuestionState = {
         key: keyOf(s),
         options: (q.options ?? []).map((o) => String(o.label)),
@@ -561,6 +600,7 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
         answer: (a) => finish(a, a === undefined ? '↩ Answer it in the terminal.' : `✅ ${a}`),
       };
       questions.set(id, st);
+      stopReminder = remindLater(s, () => st.messageId);
       void sendToSession(s, text, { reply_markup: questionKeyboard(id, st) }).then((m) => { if (m && questions.get(id)) st.messageId = m.message_id; });
     });
   }
@@ -571,18 +611,20 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
       ? `ExitPlanMode — approve this plan?\n\n${input.plan.length > 3500 ? input.plan.slice(0, 3500) + '…' : input.plan}`
       : describeTool(tool, input);
     const timeoutSec = loadConfig().telegram.permissionTimeout;
-    const timer = setTimeout(() => finish(undefined, `⌛ No answer in ${timeoutSec}s — asked in the terminal instead.`), timeoutSec * 1000);
+    const timer = setTimeout(() => finish(undefined, '⌛ No answer in time — asked in the terminal instead.'), timeoutSec * 1000);
+    const stopReminder = remindLater(s, () => pending.get(id)?.messageId);
     const finish = (d: PermissionDecision | undefined, note: string) => {
       const p = pending.get(id);
       if (!p) return;
       pending.delete(id);
       clearTimeout(timer);
+      stopReminder();
       resolve(d);
       if (p.messageId) void safe('edit', () => bot.api.editMessageText(chatId()!, p.messageId!, `${p.label}\n\n${note}`));
     };
-    pending.set(id, { key: keyOf(s), resolve: (d) => finish(d, d?.behavior === 'allow' ? '✅ Allowed' : '❌ Denied'), label: `🔐 ${label}` });
+    pending.set(id, { key: keyOf(s), resolve: (d) => finish(d, d === undefined ? '🖥 Answer it in the terminal.' : d.behavior === 'allow' ? '✅ Allowed' : '❌ Denied'), label: `🔐 ${label}` });
     void sendToSession(s, `🔐 ${label}`, {
-      reply_markup: new InlineKeyboard().text('✅ Allow', `perm:${id}:allow`).text('❌ Deny', `perm:${id}:deny`),
+      reply_markup: new InlineKeyboard().text('✅ Allow', `perm:${id}:allow`).text('❌ Deny', `perm:${id}:deny`).text('🖥 Terminal', `perm:${id}:term`),
     }).then((m) => { const p = pending.get(id); if (p && m) p.messageId = m.message_id; });
   }); }
 
@@ -722,11 +764,20 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
     return ctx.reply(lines.length ? lines.join('\n') : 'No sessions. /new <project>');
   });
 
+  /** Claude args for a new session: the explicit mode, else the project's default (/projmode). */
+  const projectModeKey = (machine: string, project: string) => `${machine}:${project}`;
+  const modeArgs = (machine: string, project: string, explicit?: string): string[] => {
+    const m = explicit ?? state.projectModes?.[projectModeKey(machine, project)];
+    return m ? ['--permission-mode', m] : [];
+  };
+
   cmd('new', async (ctx) => {
     const args = ctx.match.split(/\s+/).filter(Boolean);
     const target = args.find((a) => !a.includes('=') && a !== 'wt');
     if (!target) return ctx.reply('Usage: /new [machine:]<project> [wt] [mode=default]');
-    const mode = args.find((a) => a.startsWith('mode='))?.slice(5);
+    const rawMode = args.find((a) => a.startsWith('mode='))?.slice(5);
+    const mode = rawMode ? normalizeMode(rawMode) : undefined;
+    if (rawMode && !mode) return ctx.reply(`Unknown mode "${rawMode}". Use: ${PERMISSION_MODES.join(', ')} (bypass = bypassPermissions)`);
     const [machine, project] = target.includes(':') ? target.split(':', 2) : [undefined, target];
     try {
       let node: NodeApi;
@@ -740,8 +791,9 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
         if (hits.length > 1) return ctx.reply(`"${project}" exists on ${hits.map((n) => n.machine).join(', ')}. Use /new <machine>:${project}`);
         node = hits[0];
       }
-      const s = await node.create(project, { worktree: args.includes('wt'), claudeArgs: mode ? ['--permission-mode', mode] : [] });
-      await ctx.reply(`⏳ Started ${s.id} for ${project}${multi() ? ` on ${node.machine}` : ''}. Look for its topic.${s.warning ? `\n${s.warning}` : ''}`);
+      const claudeArgs = modeArgs(node.machine, project, mode);
+      const s = await node.create(project, { worktree: args.includes('wt'), claudeArgs });
+      await ctx.reply(`⏳ Started ${s.id} for ${project}${multi() ? ` on ${node.machine}` : ''}${claudeArgs.length ? ` in ${claudeArgs[1]} mode` : ''}. Look for its topic.${s.warning ? `\n${s.warning}` : ''}`);
     } catch (e: any) {
       await ctx.reply(`❌ ${e.message}`);
     }
@@ -997,6 +1049,40 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
     }
     return ctx.reply(`✅ ${s.id} runs in ${done.permissionMode ?? mode} mode. It is starting; type when it is idle (/status).`);
   }));
+  cmd('projmode', async (ctx) => {
+    const args = String(ctx.match ?? '').trim().split(/\s+/).filter(Boolean);
+    const here = inSession(ctx);
+    let machine: string, project: string;
+    if (here && !(args.length === 2 || args[0]?.includes(':'))) { machine = here.machine; project = here.project; }
+    else {
+      const target = args.shift();
+      if (!target) return ctx.reply('Usage, in a session topic: /projmode [mode|off]\nAnywhere: /projmode [machine:]<project> [mode|off]');
+      [machine, project] = target.includes(':') ? target.split(':', 2) as [string, string] : [fleet.localMachine, target];
+    }
+    const key = projectModeKey(machine, project);
+    const name = `${project}${multi() ? ` on ${machine}` : ''}`;
+    const want = args[0];
+    if (!want) {
+      if (Buffer.byteLength(`pm:${key}|bypassPermissions`) > 64) { // Telegram's limit for button data
+        return ctx.reply(`🔐 New sessions of ${name} start in: ${state.projectModes?.[key] ?? 'the settings default'}\nChange: /projmode ${key} <mode|off>`);
+      }
+      const kb = new InlineKeyboard().text('🔓 bypass', `pm:${key}|bypassPermissions`).text('✏️ acceptEdits', `pm:${key}|acceptEdits`).row()
+        .text('🤖 auto', `pm:${key}|auto`).text('📝 plan', `pm:${key}|plan`).text('🛡 default', `pm:${key}|default`).row().text('✖ No default', `pm:${key}|off`);
+      return ctx.reply(`🔐 New sessions of ${name} start in: ${state.projectModes?.[key] ?? 'the settings default (no project default)'}\nChange:`, { reply_markup: kb });
+    }
+    if (/^(off|none|clear)$/i.test(want)) {
+      if (state.projectModes) delete state.projectModes[key];
+      saveState(state);
+      return ctx.reply(`✖ ${name}: no default mode; new sessions follow the project settings.`);
+    }
+    const mode = normalizeMode(want);
+    if (!mode) return ctx.reply(`Unknown mode "${want}". Use: ${PERMISSION_MODES.join(', ')} (bypass = bypassPermissions), or off`);
+    state.projectModes = { ...(state.projectModes ?? {}), [key]: mode };
+    saveState(state);
+    const switchHere = here && here.machine === machine && here.project === project && here.permissionMode !== mode;
+    return ctx.reply(`✅ New sessions of ${name} start in ${mode} mode${mode === 'bypassPermissions' ? ' (deny rules in the project settings still apply)' : ''}.${switchHere ? `\nThis session is in ${here!.permissionMode ?? 'default'} mode:` : ''}`,
+      switchHere ? { reply_markup: new InlineKeyboard().text(`🔄 Switch this session to ${mode}`, `md:${mode}`) } : {});
+  });
   cmd('reload', (ctx) => needSession(ctx, async (s, n) => {
     const why = s.status === 'exited' ? undefined : reloadBlocker(s);
     if (why) return ctx.reply(`⏳ ${why}.`);
@@ -1084,6 +1170,13 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
         await runMenu(ctx, rest);
         return;
       }
+      if (kind === 'pm') { // a /projmode button: "<machine>:<project>|<mode>"
+        await ctx.answerCallbackQuery();
+        const [key, mode] = [rest.slice(0, rest.lastIndexOf('|')), rest.slice(rest.lastIndexOf('|') + 1)];
+        (ctx as any).match = `${key} ${mode}`;
+        await handlers.get('projmode')!(ctx as any);
+        return;
+      }
       if (kind === 'md') { // a /mode button: same as typing /mode <mode> in this topic
         await ctx.answerCallbackQuery();
         (ctx as any).match = rest;
@@ -1107,13 +1200,14 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
       if (kind === 'np') {
         const { machine, id: project } = splitKey(rest);
         await ctx.answerCallbackQuery({ text: `Starting ${project}…` });
-        const s = await fleet.node(machine).create(project, {});
+        const s = await fleet.node(machine).create(project, { claudeArgs: modeArgs(machine, project) });
         await ctx.reply(`⏳ Started ${s.id} for ${project}${multi() ? ` on ${machine}` : ''}. Look for its topic.${s.warning ? `\n${s.warning}` : ''}`);
         return;
       }
       if (kind === 'perm') {
         const p = pending.get(id);
         if (!p) return ctx.answerCallbackQuery({ text: 'Already answered or expired' });
+        if (action === 'term') { p.resolve(undefined); return ctx.answerCallbackQuery({ text: 'Answer it in the terminal' }); }
         p.resolve(action === 'allow' ? { behavior: 'allow' } : { behavior: 'deny', message: 'Denied from Telegram' });
         return ctx.answerCallbackQuery({ text: action === 'allow' ? 'Allowed' : 'Denied' });
       }
