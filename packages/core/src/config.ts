@@ -47,6 +47,8 @@ export interface HubConfig {
   /** Command used to start Claude in a session. */
   claudeCommand: string;
   telegram: TelegramConfig;
+  /** agent-bridge: max messages in one session-to-session thread (BRIDGE_MAX_TURNS). Default: the server's (30). */
+  bridgeMaxTurns?: number;
   hub?: HubServerConfig;
   link?: LinkConfig;
 }

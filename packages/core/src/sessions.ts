@@ -504,6 +504,7 @@ export function launchSession(cfg: HubConfig, tmux: Tmux, projectName: string, o
     CCHUB_SESSION: id,
     CCHUB_PROJECT: project.name,
     ...(mcpFile ? { AGENT_NAME: 'claude', AGENT_TAG: id, AGENT_BRIDGE_DIR: bridgeDir(project.path), AGENT_BRIDGE_ROOT: checkoutRoot } : {}),
+    ...(mcpFile && cfg.bridgeMaxTurns ? { BRIDGE_MAX_TURNS: String(cfg.bridgeMaxTurns) } : {}),
   };
   const telegram = !!(cfg.telegram.token || cfg.link);
   const prompt = sessionSystemPrompt({ telegram, bridge: !!mcpFile, title });
