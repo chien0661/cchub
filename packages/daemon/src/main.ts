@@ -71,6 +71,10 @@ async function main() {
   };
   const fleetProjects = route('GET', '/api/fleet/:machine/projects', (_r, _b, p) => remote(p.machine).projects());
   const fleetSessions = route('GET', '/api/fleet/:machine/sessions', (_r, _b, p) => remote(p.machine).sessions());
+  const fleetScreen = route('GET', '/api/fleet/:machine/sessions/:id/screen', async (r, _b, p) => {
+    const lines = Number(new URL(r.url ?? '', 'http://x').searchParams.get('lines')) || 60;
+    return { screen: await remote(p.machine).screen(p.id, Math.min(lines, 500)) };
+  });
   const fleetCreate = route('POST', '/api/fleet/:machine/sessions', (_r, b, p) => {
     if (!b.project) throw new HttpError(400, 'project is required');
     return remote(p.machine).create(String(b.project), { title: b.title, worktree: !!b.worktree, claudeArgs: b.claudeArgs });
@@ -97,7 +101,7 @@ async function main() {
     }));
   });
 
-  const server = createServer(cfg, mgr, [machines, libraryPushed, fleetProjects, fleetSessions, fleetCreate, resources, update]);
+  const server = createServer(cfg, mgr, [machines, libraryPushed, fleetProjects, fleetSessions, fleetScreen, fleetCreate, resources, update]);
   server.listen(cfg.port, '127.0.0.1', () => log(`cchub daemon "${cfg.machine}" on 127.0.0.1:${cfg.port}, ${mgr.list().length} session(s)`));
   server.on('error', (e: any) => {
     log(e.code === 'EADDRINUSE' ? `port ${cfg.port} in use: another daemon running?` : e.message);
