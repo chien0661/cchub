@@ -6,7 +6,7 @@
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
-import { bridgeName, isBroadcast, listProjects, paths, sessionIdOfPeer, type BridgeMessage, type ExternalSession, type NewSessionOptions, type RemotePeer, type Session } from '@cchub/core';
+import { bridgeName, findProject, getTask, isBroadcast, listProjects, listTasks, paths, sessionIdOfPeer, setTaskStatus, type BridgeMessage, type ExternalSession, type NewSessionOptions, type RemotePeer, type Session, type TaskInfo } from '@cchub/core';
 import { oneLine, type BoardInfo, type ClaimEvent, type PeerInfo, type PeerMessage, type RelayEvent } from './bridge.js';
 import type { AdoptOptions, CreatedSession, DuplicateEvent, PermissionDecision, SessionManager } from './manager.js';
 import type { Peer } from './rpc.js';
@@ -32,6 +32,9 @@ export interface NodeApi {
   readonly online: boolean;
   sessions(): Session[];
   projects(): Promise<ProjectInfo[]>;
+  /** Tasks of a project on that machine (docs/tasks), or one with its description. */
+  tasks(project: string, id?: string): Promise<TaskInfo[]>;
+  setTaskStatus(project: string, id: string, status: string): Promise<TaskInfo>;
   /** The session; `warning` is set when another live session works on the same repo and branch without a worktree. */
   create(project: string, opts?: NewSessionOptions): Promise<CreatedSession>;
   send(id: string, text: string): Promise<void>;
@@ -76,7 +79,13 @@ export interface NodeApi {
 }
 
 /** Methods a hub may invoke on a node over the link. */
-export const NODE_METHODS = ['projects', 'create', 'send', 'keys', 'interrupt', 'screen', 'kill', 'resume', 'trust', 'upload', 'libraryPull', 'fetchFile', 'externals', 'adopt', 'usage', 'resources', 'setMode', 'selfUpdate', 'peers', 'board', 'mute', 'stopDuplicate', 'relayIn', 'relayFailed', 'setRemotePeers'] as const;
+export const NODE_METHODS = ['projects', 'tasks', 'setTaskStatus', 'create', 'send', 'keys', 'interrupt', 'screen', 'kill', 'resume', 'trust', 'upload', 'libraryPull', 'fetchFile', 'externals', 'adopt', 'usage', 'resources', 'setMode', 'selfUpdate', 'peers', 'board', 'mute', 'stopDuplicate', 'relayIn', 'relayFailed', 'setRemotePeers'] as const;
+
+function projectDir(name: string): string {
+  const p = findProject(name);
+  if (!p) throw new Error(`no project ${name} on this machine`);
+  return p.path;
+}
 
 export function saveUpload(sessionId: string, name: string, data: Buffer): string {
   const dir = path.join(paths.home, 'uploads', sessionId.replace(/[^\w-]/g, '_'));
@@ -93,6 +102,13 @@ export class LocalNode implements NodeApi {
   sessions() { return this.mgr.list(); }
   async projects() { return listProjects().map((p) => ({ name: p.name, plugins: p.plugins })); }
   async create(project: string, opts: NewSessionOptions = {}) { return this.mgr.create(project, opts); }
+  async tasks(project: string, id?: string) {
+    const dir = projectDir(project);
+    if (!id) return listTasks(dir);
+    const t = getTask(dir, id);
+    return t ? [t] : [];
+  }
+  async setTaskStatus(project: string, id: string, status: string) { return setTaskStatus(projectDir(project), id, status); }
   async send(id: string, text: string) { await this.mgr.send(id, text); }
   async keys(id: string, keys: string[]) { this.mgr.keys(id, keys); }
   async interrupt(id: string) { this.mgr.interrupt(id); }
@@ -139,6 +155,8 @@ export class RemoteNode implements NodeApi {
     return this.peer!.call<T>(m, a, timeoutMs);
   }
   projects() { return this.call<ProjectInfo[]>('projects', []); }
+  tasks(project: string, id?: string) { return this.call<TaskInfo[]>('tasks', [project, id]); }
+  setTaskStatus(project: string, id: string, status: string) { return this.call<TaskInfo>('setTaskStatus', [project, id, status]); }
   create(project: string, opts: NewSessionOptions = {}) { return this.call<CreatedSession>('create', [project, opts]); }
   async send(id: string, text: string) { await this.call('send', [id, text]); }
   async keys(id: string, keys: string[]) { await this.call('keys', [id, keys]); }
