@@ -2,7 +2,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { beforeEach, describe, expect, it } from 'vitest';
-import { loadConfig, saveSessions, type Session } from '@cchub/core';
+import { loadConfig, paths as hubPaths0, saveSessions, type Session } from '@cchub/core';
+const hubPaths = () => hubPaths0;
 import { SessionManager, describeTool } from './manager.js';
 import { chunk, progressFromScreen, questionText } from './telegram.js';
 import { createServer } from './server.js';
@@ -115,6 +116,25 @@ describe('SessionManager.hook', () => {
     m.reconcile(); m.reconcile();
     expect(seen).toEqual([{ type: 'screen_dialog', message: expect.stringContaining('Teach auto mode') }]);
     expect(m.get('i1')).toMatchObject({ status: 'idle', waitingFor: 'Teach auto mode about your environment?' });
+  });
+
+  it('reports a deny-rule block once, with its reason and source', () => {
+    const m = manager([]);
+    const seen: any[] = [];
+    m.on('notification', (_s: any, n: any) => seen.push(n));
+    const screen = [
+      '● Bash(curl -fsSLO https://dl.min.io/minio)',
+      '  ⎿  Not run · permission denied · rule from shared project settings',
+      '     │ Reason: Permission to use Bash with command curl -fsSLO https://dl.min.io/minio',
+      '     │ has been denied.',
+      '',
+      '● Lệnh bị chặn.',
+    ].join('\n');
+    (m as any).tmux.windows = () => new Map([['p:w1', { dead: false }]]);
+    (m as any).tmux.capture = () => screen;
+    m['sessions'].set('w1', { id: 'w1', project: 'p', title: 't', cwd: '/tmp', target: '=p:w1', status: 'working', createdAt: '', updatedAt: '' });
+    m.reconcile(); m.reconcile();
+    expect(seen).toEqual([{ type: 'blocked', message: 'Permission to use Bash with command curl -fsSLO https://dl.min.io/minio has been denied.\n(rule from shared project settings)' }]);
   });
 
   it('ignores hooks from sessions it does not own', async () => {
@@ -892,8 +912,37 @@ describe('dialogs in the terminal', () => {
 
   it('gives questions a longer wait than Allow/Deny, never shorter', async () => {
     const { questionTimeout } = await import('@cchub/core');
-    expect(questionTimeout({ telegram: { permissionTimeout: 300 } })).toBe(1800);
+    expect(questionTimeout({ telegram: { permissionTimeout: 300 } })).toBe(86_400); // a day by default
     expect(questionTimeout({ telegram: { permissionTimeout: 300, questionTimeout: 600 } })).toBe(600);
     expect(questionTimeout({ telegram: { permissionTimeout: 900, questionTimeout: 60 } })).toBe(900);
   });
+
+  it('reads the old default permission timeout (300 s) as the new default, a day', () => {
+    loadConfig(); // writes the file when missing
+    const before = fs.readFileSync(hubPaths().config, 'utf8');
+    try {
+      const c = JSON.parse(before);
+      fs.writeFileSync(hubPaths().config, JSON.stringify({ ...c, telegram: { ...c.telegram, permissionTimeout: 300 } }));
+      expect(loadConfig().telegram.permissionTimeout).toBe(86_400);
+      fs.writeFileSync(hubPaths().config, JSON.stringify({ ...c, telegram: { ...c.telegram, permissionTimeout: 120 } }));
+      expect(loadConfig().telegram.permissionTimeout).toBe(120);
+    } finally { fs.writeFileSync(hubPaths().config, before); }
+  });
 });
+
+describe('screen and process parsing', () => {
+  it('finds deny blocks without a Reason line from the command above', async () => {
+    const { parseDenials } = await import('./manager.js');
+    expect(parseDenials('  ⎿  $ wget x\n  ⎿  Not run · permission denied · rule from user settings')).toEqual([{ source: 'user settings', reason: 'Blocked: wget x' }]);
+    expect(parseDenials('nothing here')).toEqual([]);
+  });
+
+  it('parses ps output', async () => {
+    const { parsePs } = await import('./manager.js');
+    expect(parsePs('  12   1 claude --mcp-config=/x/bridge-mcp.json\n  40  12 node /lib/agent-bridge-server/index.js\n')).toEqual([
+      { pid: 12, ppid: 1, args: 'claude --mcp-config=/x/bridge-mcp.json' },
+      { pid: 40, ppid: 12, args: 'node /lib/agent-bridge-server/index.js' },
+    ]);
+  });
+});
+

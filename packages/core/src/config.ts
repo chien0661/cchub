@@ -10,9 +10,9 @@ export interface TelegramConfig {
   chatId?: number;
   /** Telegram user ids allowed to control sessions. */
   allowedUsers: number[];
-  /** Seconds to wait for an Allow/Deny tap before falling back to the terminal prompt. */
+  /** Seconds to wait for an Allow/Deny tap before falling back to the terminal prompt. Default 86400 (a day). */
   permissionTimeout: number;
-  /** Seconds an AskUserQuestion waits for answers on Telegram before going back to the terminal. Default 1800. */
+  /** Seconds an AskUserQuestion waits for answers on Telegram before going back to the terminal. Default 86400. */
   questionTimeout?: number;
   /** Post in General when a plan limit crosses these percentages (empty = off). Default [80, 95]. */
   usageAlerts?: number[];
@@ -53,13 +53,17 @@ export interface HubConfig {
 
 export const HUB_PORT = 47822;
 
+const DAY = 86_400;
+/** 300 s was the old default, written into every config.json; it meant "the default", which is now a day. */
+const OLD_DEFAULT_PERMISSION_TIMEOUT = 300;
+
 const DEFAULTS = (): HubConfig => ({
   machine: os.hostname().split('.')[0].toLowerCase(),
   port: 47821,
   token: crypto.randomBytes(24).toString('hex'),
   tmuxSocket: 'cchub',
   claudeCommand: 'claude',
-  telegram: { allowedUsers: [], permissionTimeout: 300 },
+  telegram: { allowedUsers: [], permissionTimeout: DAY },
 });
 
 /** Load config, creating it (mode 600) with a fresh token on first use. */
@@ -69,6 +73,7 @@ export function loadConfig(): HubConfig {
   const exists = fs.existsSync(file);
   const c = readJson<Partial<HubConfig>>(file, {});
   const cfg: HubConfig = { ...d, ...c, telegram: { ...d.telegram, ...(c.telegram ?? {}) } };
+  if (cfg.telegram.permissionTimeout === OLD_DEFAULT_PERMISSION_TIMEOUT) cfg.telegram.permissionTimeout = DAY;
   if (!exists || !c.token) saveConfig(cfg);
   return cfg;
 }
@@ -85,4 +90,4 @@ export const MACHINE_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
 
 /** AskUserQuestion wait on Telegram (seconds): never shorter than the Allow/Deny wait. */
 export const questionTimeout = (cfg: { telegram: { permissionTimeout: number; questionTimeout?: number } }) =>
-  Math.max(cfg.telegram.questionTimeout ?? 1800, cfg.telegram.permissionTimeout);
+  Math.max(cfg.telegram.questionTimeout ?? 86_400, cfg.telegram.permissionTimeout);

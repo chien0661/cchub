@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -83,6 +84,11 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
   /** Duplicate-conversation scan period (reconcile runs every 5 s). */
   dupEveryMs = 30_000;
   private readonly bypassAnswered = new Map<string, number>();
+  /** Deny-rule blocks already reported per window. */
+  private readonly denialsSeen = new Map<string, string[]>();
+  /** Consecutive bridge checks without an agent-bridge process, per window. */
+  private readonly bridgeMissing = new Map<string, number>();
+  private lastBridgeScan = 0;
   /** Dialog on screen per window that no hook reports (so each one is sent to Telegram once). */
   private readonly screenDialog = new Map<string, { text: string; title: string; seen: number; notified: boolean }>();
   private lastDupScan = Date.now(); // the constructor's reconcile must not scan before anyone listens
@@ -512,6 +518,47 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
       // A dialog no hook tells us about: at startup (bypass warning, MCP approval…) or popped up while idle
       // (Claude's own panels, e.g. "Teach auto mode…"). Tell the user once per distinct dialog.
       if (s.status === 'starting' || s.status === 'idle') this.watchDialog(s);
+      if (s.status === 'working' || s.status === 'idle') this.watchDenials(s);
+    }
+    if (Date.now() - this.lastBridgeScan >= 60_000) {
+      this.lastBridgeScan = Date.now();
+      try { this.watchBridges(wins); } catch (e: any) { console.log(new Date().toISOString(), 'bridge watch:', e.message); }
+    }
+  }
+
+  /** Claude refused a tool because of a deny rule (bypass mode does not lift those): tell the user once per block. */
+  private watchDenials(s: Session): void {
+    let screen = '';
+    try { screen = this.tmux.capture(s.target, 60); } catch { return; }
+    const found = parseDenials(screen);
+    if (!found.length) return;
+    const seen = this.denialsSeen.get(s.target) ?? [];
+    for (const d of found) {
+      const key = `${d.source}|${d.reason}`;
+      if (seen.includes(key)) continue;
+      seen.push(key);
+      this.emit('notification', s, { type: 'blocked', message: `${d.reason}\n(rule from ${d.source})` });
+    }
+    this.denialsSeen.set(s.target, seen.slice(-30));
+  }
+
+  /**
+   * agent-bridge (the MCP server sessions use to talk to each other) runs as a child of Claude. If it died, the
+   * session silently can't reach its peers: report it once (twice missing in a row), until it is back.
+   */
+  private watchBridges(wins: Map<string, { pid?: number }>): void {
+    if (process.platform === 'win32') return;
+    const r = execFileSync('ps', ['-eo', 'pid=,ppid=,args='], { encoding: 'utf8', timeout: 10_000, maxBuffer: 16 << 20 });
+    const procs = parsePs(r);
+    for (const s of this.sessions.values()) {
+      if (s.status !== 'idle' && s.status !== 'working') continue;
+      const pid = wins.get(s.target.replace(/^=/, ''))?.pid;
+      const claude = pid ? procs.find((p) => p.pid === pid) : undefined;
+      if (!claude || !/bridge-mcp\.json/.test(claude.args)) continue; // not launched with agent-bridge
+      const ok = procs.some((p) => p.ppid === pid && /agent-bridge-server[\\/]index\.js/.test(p.args));
+      const n = ok ? 0 : (this.bridgeMissing.get(s.target) ?? 0) + 1;
+      this.bridgeMissing.set(s.target, n);
+      if (n === 2) this.emit('notification', s, { type: 'bridge_down', message: 'agent-bridge stopped in this session: it cannot message or see its peers. /reload starts it again (same conversation).' });
     }
   }
 
@@ -605,6 +652,34 @@ export function dialogText(screen: string, max = 14): string {
   const tail = lines.slice(-max);
   const indent = Math.min(...tail.map((l) => /^\s*/.exec(l)![0].length));
   return tail.map((l) => l.slice(indent)).join('\n');
+}
+
+/** "Not run · permission denied · rule from <source>" blocks on a Claude screen, with the Reason text. */
+export function parseDenials(screen: string): { source: string; reason: string }[] {
+  const lines = screen.split('\n').map((l) => l.replace(/[│⎿]/g, ' ').trim());
+  const out: { source: string; reason: string }[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const m = /permission denied · rule from (.+)$/i.exec(lines[i]);
+    if (!m) continue;
+    let reason = '';
+    const r = lines.slice(i + 1, i + 3).findIndex((l) => l.startsWith('Reason:'));
+    if (r >= 0) {
+      const parts = [lines[i + 1 + r].slice(7).trim()];
+      for (let j = i + 2 + r; j < lines.length && lines[j] && !/^(●|❯|✻|─)/.test(lines[j]) && parts.join(' ').length < 400; j++) parts.push(lines[j]);
+      reason = parts.join(' ');
+    } else {
+      // no Reason line: the command is on the line(s) above, after "$ "
+      const cmd = lines.slice(Math.max(0, i - 3), i).reverse().find((l) => l.startsWith('$ '));
+      reason = cmd ? `Blocked: ${cmd.slice(2)}` : 'A tool call was blocked';
+    }
+    out.push({ source: m[1].trim(), reason: reason.slice(0, 400) });
+  }
+  return out;
+}
+
+export function parsePs(out: string): { pid: number; ppid: number; args: string }[] {
+  return out.split('\n').map((l) => /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(l)).filter((m): m is RegExpExecArray => !!m)
+    .map((m) => ({ pid: Number(m[1]), ppid: Number(m[2]), args: m[3] }));
 }
 
 export function needsUser(type: string | undefined, message: unknown): boolean {
