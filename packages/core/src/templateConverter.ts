@@ -3,6 +3,7 @@
  * CCHub library plugins. Mapping and path rewrites are declared below so a newer
  * template version can be re-imported with `cchub library import-template <dir>`.
  */
+import { addFrontmatter } from './skillMeta.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -319,7 +320,7 @@ export function convertTemplate(templateDir: string, opts: { installMcpDeps?: bo
         // ${CLAUDE_PLUGIN_ROOT} is substituted in skills; agents and other docs get the absolute library path.
         const root = rel.startsWith('skills/') ? '${CLAUDE_PLUGIN_ROOT}' : path.join(paths.plugins, spec.name);
         const before = fs.readFileSync(abs, 'utf8');
-        const after = rewriteMarkdown(before, { pluginRoot: root, scriptsInPlugin, agentsInPlugin: spec.agents === 'all' });
+        const after = addFrontmatter(rel, rewriteMarkdown(before, { pluginRoot: root, scriptsInPlugin, agentsInPlugin: spec.agents === 'all' }));
         if (after !== before) fs.writeFileSync(abs, after);
       }
       applyPatches(tmp, report, seen);
