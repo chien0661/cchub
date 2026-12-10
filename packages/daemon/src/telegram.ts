@@ -22,6 +22,7 @@ import { formatResources, type Resources } from './resources.js';
 import { reloadBlocker, reloadSession } from './reload.js';
 import { formatUpdate, noticeFile, scheduleRestart } from './selfupdate.js';
 import { autoUpdateRound } from './autoupdate.js';
+import type { AuthStatus } from './authlogin.js';
 import { formatTaskDetail, formatTaskList, formatTaskSummary, parseTaskArgs, STATUS_ICON, taskIdOfCommand } from './taskview.js';
 import { MirrorCoalescer, peerLine, type BoardInfo, type PeerInfo } from './bridge.js';
 import { limiter, rewriteReply, worthRewriting } from './friendly.js';
@@ -101,6 +102,7 @@ export const BOT_COMMANDS = [
   { command: 'sessions', description: 'List sessions and their state' },
   { command: 'new', description: 'Start Claude: /new [machine:]<project> [wt] [mode=plan]' },
   { command: 'usage', description: 'Claude plan usage (5h / week)' },
+  { command: 'login', description: 'Claude sign-in: status, or /login [machine] to sign in again' },
   { command: 'upgrade', description: 'Upgrade cchub everywhere (git pull, build, restart) · /upgrade force' },
   { command: 'res', description: 'CPU, RAM and disk of every machine' },
   { command: 'tasks', description: 'Tasks of this project (or all projects), grouped by status' },
@@ -135,6 +137,7 @@ export const HELP = `CCHub bot
 In the General topic:
   /machines — connected machines
   /usage — Claude plan usage (5h session, week) on every machine — works in any topic
+  /login — Claude sign-in state of every machine; /login <machine> (or in a session topic: that machine) signs in again: open the link, then send the code here
   /res — CPU, RAM, swap and disk use of every machine — works in any topic
   /upgrade — upgrade cchub on every machine (git pull, build, restart the daemon; sessions keep running)
   /upgrade force — same, but a checkout with local changes or on another branch is stashed and switched to master
@@ -984,6 +987,74 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
   };
   scheduleAutoUpdate(true);
 
+  // ---------- Claude sign-in: /login, the code comes back as the next message in that topic ----------
+  const logins = new Map<string, { machine: string; at: number }>();
+  const LOGIN_TTL = 15 * 60_000;
+  const loginKey = (ctx: Context) => `${ctx.chat?.id}:${ctx.msg?.message_thread_id ?? (ctx as any).callbackQuery?.message?.message_thread_id ?? 0}`;
+  const daysLeft = (iso?: string) => iso ? Math.floor((Date.parse(iso) - Date.now()) / 86_400_000) : undefined;
+  const authLine = (machine: string, a: AuthStatus) => {
+    if (a.error || !a.loggedIn) return `🔴 ${machine} — not signed in${a.error ? `: ${a.error}` : ''}`;
+    const d = daysLeft(a.expiresAt);
+    const when = a.expiresAt ? ` · expires ${new Date(a.expiresAt).toLocaleDateString('vi-VN')}${d !== undefined ? ` (${d < 0 ? 'expired' : `${d} day(s) left`})` : ''}` : '';
+    return `${d !== undefined && d <= 3 ? '🟡' : '🟢'} ${machine} — ${a.email ?? a.method ?? 'signed in'}${when}`;
+  };
+  const authOf = async (n: NodeApi): Promise<AuthStatus> => {
+    if (!n.online) return { loggedIn: false, error: 'offline' };
+    try { return await n.authStatus(); } catch (e: any) { return { loggedIn: false, error: /unknown method/i.test(e.message) ? 'cchub too old there: /upgrade' : e.message }; }
+  };
+  const loginKeyboard = (machines: string[]) => {
+    const kb = new InlineKeyboard();
+    machines.forEach((m, i) => { kb.text(`🔑 Sign in ${m}`, `li:${m}`); if (i % 2) kb.row(); });
+    return kb;
+  };
+  async function startLogin(ctx: Context, machine: string) {
+    const n = fleet.nodes.get(machine);
+    if (!n) return ctx.reply(`Unknown machine: ${machine}`);
+    if (!n.online) return ctx.reply(`⚫ ${machine} is offline.`);
+    await ctx.reply(`⏳ Starting claude auth login on ${machine}…`);
+    let r;
+    try { r = await n.authLogin(); } catch (e: any) { return ctx.reply(`❌ ${/unknown method/i.test(e.message) ? `cchub on ${machine} is too old: /upgrade first` : e.message}`); }
+    if (!r.url) return ctx.reply(`❌ ${r.error ?? 'no sign-in link'}${r.screen ? `\n${pre(r.screen)}` : ''}`, { parse_mode: 'HTML' });
+    logins.set(loginKey(ctx), { machine, at: Date.now() });
+    return ctx.reply(`🔑 Sign in Claude on <b>${machine}</b>:\n1. Open this link and sign in with the account to use there:\n${r.url}\n2. Copy the code the page shows and send it here as your next message (within 15 min).`, { parse_mode: 'HTML', link_preview_options: { is_disabled: true } });
+  }
+  async function finishLogin(ctx: Context, machine: string, code: string) {
+    await ctx.react('👀').catch(() => {});
+    try {
+      const r = await fleet.node(machine).authCode(code);
+      if (r.ok) return ctx.reply(`✅ ${authLine(machine, r.status!)}\nSessions on ${machine} use the new sign-in; if one still says it is logged out, /reload it.`);
+      return ctx.reply(`❌ Sign-in on ${machine} did not finish:\n${pre(r.screen)}\nTry again: /login ${machine}`, { parse_mode: 'HTML' });
+    } catch (e: any) { return ctx.reply(`❌ ${e.message}`); }
+  }
+  cmd('login', async (ctx) => {
+    const arg = String(ctx.match ?? '').trim();
+    const s = inSession(ctx);
+    if (arg && arg !== 'status') return startLogin(ctx, arg);
+    if (!arg && s) return startLogin(ctx, s.machine);
+    if (!arg && !multi()) return startLogin(ctx, fleet.localMachine);
+    const list = nodes();
+    const lines = await Promise.all(list.map(async (n) => authLine(n.machine, await authOf(n))));
+    return ctx.reply(`Claude sign-in\n${lines.join('\n')}\n\nSign in again with a button or /login <machine>.`, { reply_markup: loginKeyboard(list.filter((n) => n.online).map((n) => n.machine)) });
+  });
+  // warn in General when a machine's sign-in is about to expire (once per machine and expiry date)
+  const authWarned = new Set<string>();
+  async function authTick() {
+    const chat = chatId();
+    if (!chat) return;
+    for (const n of nodes().filter((x) => x.online)) {
+      const a = await authOf(n);
+      if (a.error === 'offline' || a.error?.includes('too old')) continue;
+      const d = daysLeft(a.expiresAt);
+      if (a.loggedIn && (d === undefined || d > 3)) continue;
+      const key = `${n.machine}:${a.loggedIn ? a.expiresAt : 'out'}`;
+      if (authWarned.has(key)) continue;
+      authWarned.add(key);
+      await safe('auth warning', () => bot.api.sendMessage(chat, `⚠️ Claude sign-in\n${authLine(n.machine, a)}\nSign in again before it ends:`, { reply_markup: loginKeyboard([n.machine]) }));
+    }
+  }
+  setTimeout(() => void authTick().catch((e) => log('auth check:', e.message)), 10 * 60_000).unref();
+  setInterval(() => void authTick().catch((e) => log('auth check:', e.message)), 6 * 3600_000).unref();
+
   cmd('res', async (ctx) => {
     const results = await Promise.all(nodes().map(async (n): Promise<Resources> => {
       if (!n.online) return { machine: n.machine, error: 'offline' } as Resources;
@@ -1168,6 +1239,11 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
       return { s, n: nodeOf(s) };
     };
     try {
+      if (kind === 'li') {
+        await ctx.answerCallbackQuery();
+        await startLogin(ctx, rest);
+        return;
+      }
       if (kind === 'm') {
         await ctx.answerCallbackQuery();
         await runMenu(ctx, rest);
@@ -1396,6 +1472,11 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
   });
 
   bot.on('message:text', async (ctx) => {
+    const login = logins.get(loginKey(ctx));
+    if (login && !ctx.message.text.startsWith('/')) {
+      logins.delete(loginKey(ctx));
+      if (Date.now() - login.at < LOGIN_TTL) return finishLogin(ctx, login.machine, ctx.message.text);
+    }
     const s = inSession(ctx);
     if (!s) {
       if (await explainMissing(ctx)) return;
