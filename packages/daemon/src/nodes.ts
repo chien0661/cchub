@@ -14,6 +14,7 @@ import { runLibraryPull, type PullSummary } from './libsync.js';
 import { planUsage, type PlanUsage } from './usage.js';
 import { readResources, type Resources } from './resources.js';
 import { selfUpdate, type UpdateOptions, type UpdateResult } from './selfupdate.js';
+import { authLoginCode, authLoginStart, authStatus, type AuthStatus, type LoginResult, type LoginStart } from './authlogin.js';
 import { prepareFiles, type DeliveryResult, type OutFile, type OutMessage } from './outbox.js';
 
 export type FSession = Session & { machine: string };
@@ -64,6 +65,12 @@ export interface NodeApi {
   setRemotePeers(peers: (RemotePeer & { project: string })[]): Promise<void>;
   /** Claude plan usage of the account logged in on that machine. */
   usage(): Promise<PlanUsage>;
+  /** Claude sign-in state of that machine. */
+  authStatus(): Promise<AuthStatus>;
+  /** Start `claude auth login` there; returns the sign-in URL. */
+  authLogin(): Promise<LoginStart>;
+  /** Type the code from the sign-in page into the running login. */
+  authCode(code: string): Promise<LoginResult>;
   /** git pull + build cchub on that machine; restarts its daemon when something changed (restart !== false). */
   selfUpdate(opts?: UpdateOptions): Promise<UpdateResult>;
   /** Switch a session's permission mode (Claude restarts on the same conversation). */
@@ -79,7 +86,7 @@ export interface NodeApi {
 }
 
 /** Methods a hub may invoke on a node over the link. */
-export const NODE_METHODS = ['projects', 'tasks', 'setTaskStatus', 'create', 'send', 'keys', 'interrupt', 'screen', 'kill', 'resume', 'trust', 'upload', 'libraryPull', 'fetchFile', 'externals', 'adopt', 'usage', 'resources', 'setMode', 'selfUpdate', 'peers', 'board', 'mute', 'stopDuplicate', 'relayIn', 'relayFailed', 'setRemotePeers'] as const;
+export const NODE_METHODS = ['projects', 'tasks', 'setTaskStatus', 'create', 'send', 'keys', 'interrupt', 'screen', 'kill', 'resume', 'trust', 'upload', 'libraryPull', 'fetchFile', 'externals', 'adopt', 'usage', 'resources', 'setMode', 'selfUpdate', 'authStatus', 'authLogin', 'authCode', 'peers', 'board', 'mute', 'stopDuplicate', 'relayIn', 'relayFailed', 'setRemotePeers'] as const;
 
 function projectDir(name: string): string {
   const p = findProject(name);
@@ -129,6 +136,9 @@ export class LocalNode implements NodeApi {
   async externals() { return this.mgr.externals(); }
   adopt(ref: string | undefined, opts: AdoptOptions = {}) { return this.mgr.adopt(ref, { ...opts, whenIdle: false }) as Promise<Session>; }
   usage() { return planUsage(); }
+  async authStatus() { return authStatus(); }
+  authLogin() { return authLoginStart(); }
+  authCode(code: string) { return authLoginCode(code); }
   setMode(id: string, mode: string) { return this.mgr.setMode(id, mode); }
   selfUpdate(opts: UpdateOptions = {}) { return selfUpdate({ ...opts, root: undefined }); }
   async resources() { return { ...(await readResources()), sessions: this.mgr.list().filter((s) => s.status !== 'exited').length }; }
@@ -175,6 +185,9 @@ export class RemoteNode implements NodeApi {
   externals() { return this.call<ExternalSession[]>('externals', []); }
   adopt(ref: string | undefined, opts: AdoptOptions = {}) { return this.call<Session>('adopt', [ref, opts], 60_000); }
   usage() { return this.call<PlanUsage>('usage', [], 30_000); }
+  authStatus() { return this.call<AuthStatus>('authStatus', [], 40_000); }
+  authLogin() { return this.call<LoginStart>('authLogin', [], 60_000); }
+  authCode(code: string) { return this.call<LoginResult>('authCode', [code], 90_000); }
   resources() { return this.call<Resources>('resources', [], 30_000); }
   setMode(id: string, mode: string) { return this.call<Session>('setMode', [id, mode], 60_000); }
   selfUpdate(opts: UpdateOptions = {}) { return this.call<UpdateResult>('selfUpdate', [opts], 30 * 60_000); }
