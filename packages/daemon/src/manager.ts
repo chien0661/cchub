@@ -19,6 +19,12 @@ export interface PermissionRequest {
 }
 
 /** updatedInput replaces the tool input, e.g. AskUserQuestion answered from Telegram ({ questions, answers }). */
+/** Tools that ask the user something rather than for permission: never auto-answered. */
+const USER_QUESTIONS = new Set(['AskUserQuestion', 'ExitPlanMode']);
+/** In bypassPermissions every permission request is allowed without asking. */
+export const autoAllowed = (mode: string | undefined, tool: string | undefined) =>
+  mode === 'bypassPermissions' && !USER_QUESTIONS.has(String(tool));
+
 export type PermissionDecision = { behavior: 'allow'; updatedInput?: Record<string, unknown> } | { behavior: 'deny'; message?: string };
 
 /**
@@ -621,6 +627,12 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
         this.releaseClaims(s);
         break;
       case 'PermissionRequest': {
+        // Bypass means bypass: Claude still asks for some things in that mode (e.g. writes to .git or
+        // .claude); allow them here. Questions to the user (AskUserQuestion, plan approval) still go out.
+        if (autoAllowed(body.permission_mode ?? s.permissionMode, body.tool_name)) {
+          console.log(new Date().toISOString(), `bypass ${s.id}: allowed ${describeTool(body.tool_name, body.tool_input).slice(0, 160)}`);
+          return { hookSpecificOutput: { hookEventName: 'PermissionRequest', decision: { behavior: 'allow' } } };
+        }
         const what = describeTool(body.tool_name, body.tool_input);
         this.update(s, { status: 'waiting', waitingFor: what });
         if (!this.permissionHandler) return {};

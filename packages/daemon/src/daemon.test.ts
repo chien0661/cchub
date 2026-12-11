@@ -4,7 +4,7 @@ import path from 'node:path';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { loadConfig, paths as hubPaths0, saveSessions, type Session } from '@cchub/core';
 const hubPaths = () => hubPaths0;
-import { SessionManager, describeTool } from './manager.js';
+import { SessionManager, describeTool, autoAllowed as hubAutoAllowed } from './manager.js';
 import { chunk, progressFromScreen, questionText } from './telegram.js';
 import { createServer } from './server.js';
 
@@ -152,6 +152,21 @@ describe('SessionManager.hook', () => {
     expect(asked).toBe('Bash: ls -la');
     expect(out).toEqual({ hookSpecificOutput: { hookEventName: 'PermissionRequest', decision: { behavior: 'allow' } } });
     expect(m.get('bb2').status).toBe('working');
+  });
+
+  it('allows every permission request of a bypass session without asking, but still asks questions', async () => {
+    const m = manager([fakeSession('by1')]);
+    m.get('by1').permissionMode = 'bypassPermissions';
+    let asked = 0;
+    m.permissionHandler = async () => { asked++; return undefined; };
+    const allow = { hookSpecificOutput: { hookEventName: 'PermissionRequest', decision: { behavior: 'allow' } } };
+    expect(await m.hook('PermissionRequest', 'by1', { tool_name: 'Write', tool_input: { file_path: '/p/.git/config' } })).toEqual(allow);
+    // the mode in the hook wins: switched to default with shift+tab -> asks again
+    expect(await m.hook('PermissionRequest', 'by1', { tool_name: 'Bash', tool_input: { command: 'ls' }, permission_mode: 'default' })).toEqual({});
+    expect(await m.hook('PermissionRequest', 'by1', { tool_name: 'AskUserQuestion', tool_input: { questions: [] } })).toEqual({});
+    expect(asked).toBe(2);
+    expect(hubAutoAllowed('bypassPermissions', 'Edit')).toBe(true);
+    expect(hubAutoAllowed('acceptEdits', 'Edit')).toBe(false);
   });
 
   it('falls back to the terminal prompt when nobody answers', async () => {
