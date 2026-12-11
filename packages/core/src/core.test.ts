@@ -157,6 +157,21 @@ describe('bypass settings', () => {
     expect(out.env).toEqual({ A: '1' });
     expect(out.hooks.Stop.map((h: any) => h.hooks[0].command)).toEqual(['a', 'b']);
   });
+  it('folds in user settings without their rules when those have deny/ask', () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'cchub-ucfg-'));
+    const prev = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = home;
+    try {
+      expect(hub.userSettingsHaveRules()).toBe(false);
+      fs.writeFileSync(path.join(home, 'settings.json'), JSON.stringify({ permissions: { deny: ['Bash(curl:*)'], allow: ['Read'] }, model: 'opus' }));
+      expect(hub.userSettingsHaveRules()).toBe(true);
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cchub-bp-'));
+      const out = JSON.parse(fs.readFileSync(hub.bypassSettings(path.join(dir, 'none.json'), dir, 'cd34', true), 'utf8'));
+      expect(out).toEqual({ permissions: { allow: ['Read'] }, model: 'opus' });
+    } finally {
+      if (prev === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = prev;
+    }
+  });
 });
 
 describe('migrator', () => {

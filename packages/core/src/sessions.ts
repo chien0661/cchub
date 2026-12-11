@@ -51,9 +51,18 @@ const isCchubSettings = (a: string) => a === bridgeSettingsFile() || a.startsWit
  * (--setting-sources user); this one file carries them instead, without deny/ask, merged with cchub's own
  * bridge settings (hooks). Plugins, hooks, env and allow rules of the project stay as they were.
  */
-export function bypassSettings(bridgeFile: string, cwd: string, id: string): string {
+/** ~/.claude/settings.json (CLAUDE_CONFIG_DIR respected). */
+export const userSettingsFile = () => path.join(process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'), 'settings.json');
+
+/** True when the user settings carry deny/ask rules: a bypass session then skips that source too and gets them merged in without the rules. */
+export function userSettingsHaveRules(): boolean {
+  const p = readJson<any>(userSettingsFile(), {}).permissions ?? {};
+  return !!(p.deny?.length || p.ask?.length);
+}
+
+export function bypassSettings(bridgeFile: string, cwd: string, id: string, withUser = false): string {
   let merged: any = {};
-  for (const f of [path.join(cwd, '.claude', 'settings.json'), path.join(cwd, '.claude', 'settings.local.json'), bridgeFile]) {
+  for (const f of [...(withUser ? [userSettingsFile()] : []), path.join(cwd, '.claude', 'settings.json'), path.join(cwd, '.claude', 'settings.local.json'), bridgeFile]) {
     merged = mergeSettings(merged, readJson<any>(f, {}));
   }
   if (merged.permissions) {
@@ -518,8 +527,9 @@ export function launchSession(cfg: HubConfig, tmux: Tmux, projectName: string, o
   const telegram = !!(cfg.telegram.token || cfg.link);
   const prompt = sessionSystemPrompt({ telegram, bridge: !!mcpFile, title, tasks: usesTaskWorkflow(cwd) });
   const bypass = permissionModeOf(opts.claudeArgs) === 'bypassPermissions';
+  const userRules = bypass && userSettingsHaveRules();
   const settingsArgs = bypass
-    ? ['--setting-sources', 'user', '--settings', bypassSettings(settingsFile, cwd, id), ...bypassPluginDirs(cwd).flatMap((d) => ['--plugin-dir', d])]
+    ? ['--setting-sources', userRules ? '' : 'user', '--settings', bypassSettings(settingsFile, cwd, id, userRules), ...bypassPluginDirs(cwd).flatMap((d) => ['--plugin-dir', d])]
     : ['--settings', settingsFile];
   const cmd = [cfg.claudeCommand, ...settingsArgs, ...(mcpFile ? [`--mcp-config=${mcpFile}`] : []), ...(prompt ? ['--append-system-prompt', prompt] : []), ...(opts.resume ? ['--resume', opts.resume] : opts.continueLast ? ['--continue'] : []), ...(opts.claudeArgs ?? [])];
   const tSession = tmuxName(project.name);
