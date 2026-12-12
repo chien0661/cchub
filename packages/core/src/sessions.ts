@@ -219,6 +219,11 @@ export class Tmux {
 
   killWindow(target: string): void {
     this.run('kill-window', '-t', target);
+    // psmux keeps the last window of a session: end the session then
+    if (isWin) {
+      const name = target.replace(/^=/, '');
+      if (this.windows().has(name)) this.run('kill-session', '-t', `=${name.split(':')[0]}`);
+    }
   }
 }
 
