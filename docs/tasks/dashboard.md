@@ -1,6 +1,6 @@
 # Task Tracking Dashboard
 
-**Last Updated**: 2026-12-09 13:09:49 (auto-generated)
+**Last Updated**: 2026-12-12 11:38:01 (auto-generated)
 
 > **⚠️ Note**: This file is auto-generated. Do not edit manually.
 > To update task status, use: `/task-status TASK-ID STATUS`
@@ -12,21 +12,30 @@
 
 | Metric | Count |
 |--------|-------|
-| **Total Tasks** | 4 |
+| **Total Tasks** | 5 |
+| **IN_REVIEW** | 1 |
 | **DONE** | 4 |
 
 ### By Priority
 
-- **High**: 4 tasks
+- **High**: 5 tasks
 
 ### By Agent
 
-- **Claude**: 2 tasks (TASK-003, TASK-004)
+- **Claude**: 3 tasks (TASK-003, TASK-004, TASK-005)
 - **Unassigned**: 2 tasks (TASK-001, TASK-002)
 
 ---
 
 ## Active Tasks
+
+### 🔴 High Priority
+
+#### IN_REVIEW
+
+- **[TASK-005](tasks/TASK-005/task.md)** - Windows native node (no WSL)
+  - **Assigned**: Claude
+  - **Branch**: `feat/windows-native`
 
 ---
 
