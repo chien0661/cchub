@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import { paths } from './paths.js';
+import { defaultClaudeCommand } from './platform.js';
 import { readJson, writeJson } from './fsutil.js';
 
 export interface TelegramConfig {
@@ -64,7 +65,7 @@ const DEFAULTS = (): HubConfig => ({
   port: 47821,
   token: crypto.randomBytes(24).toString('hex'),
   tmuxSocket: 'cchub',
-  claudeCommand: 'claude',
+  claudeCommand: defaultClaudeCommand(),
   telegram: { allowedUsers: [], permissionTimeout: DAY },
 });
 
