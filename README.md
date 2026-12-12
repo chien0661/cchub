@@ -214,6 +214,31 @@ cchub hub machines                   # xem máy nào đang online
 
 Nên để code dự án trong ổ của WSL (`~/code/...`) thay vì `/mnt/c/...`, vì đọc file qua `/mnt/c` chậm hơn nhiều.
 
+### Windows chạy thẳng (không WSL)
+
+cchub chạy thẳng trên Windows: session nằm trong [psmux](https://github.com/psmux/psmux) (bản giống tmux cho Windows) và Claude là `claude.exe` bản Windows. Session vẫn chạy khi daemon khởi động lại hoặc tự cập nhật, giống tmux trên Linux. CI `windows` chạy thử trên `windows-latest` ở mỗi PR.
+
+Cài một lần, trong **PowerShell** (không cần quyền admin, trừ Chocolatey):
+```powershell
+winget install OpenJS.NodeJS.LTS Git.Git        # Node 22 và Git for Windows (Claude dùng Git Bash làm shell)
+choco install psmux -y                          # hoặc: winget install psmux / scoop install psmux
+irm https://claude.ai/install.ps1 | iex         # claude.exe vào %USERPROFILE%\.local\bin
+[Environment]::SetEnvironmentVariable('Path', "$env:USERPROFILE\.local\bin;" + [Environment]::GetEnvironmentVariable('Path','User'), 'User')
+```
+Mở PowerShell mới, rồi:
+```powershell
+claude                                          # đăng nhập một lần (hoặc /login từ Telegram sau khi join)
+git clone https://github.com/chien0661/cchub.git $HOME\cchub; cd $HOME\cchub; npm ci; npm run build
+Set-Content $HOME\.local\bin\cchub.cmd "@node `"$HOME\cchub\packages\cli\dist\index.js`" %*"
+cchub library clone https://github.com/<you>/cchub-library.git
+cchub project add C:\code\du-an -p cw-core
+cchub node join ws://<ip-tailscale-của-hub>:47822 win-native <token>   # tự tạo task "CCHub daemon" chạy lúc đăng nhập Windows
+```
+- Daemon chạy ẩn qua Task Scheduler (task `CCHub daemon`, lúc đăng nhập). Log: `%USERPROFILE%\.cchub\daemon.log`.
+- Xem một session ngay trên máy: `cchub s attach <id>` (psmux attach).
+- Chưa hỗ trợ trên Windows: `adopt` (nhận session mở ngoài cchub), báo bản sao trùng, theo dõi agent-bridge chết.
+- Nếu máy đang chạy cchub trong WSL, dùng **tên máy khác** (ví dụ `win-native`) để hai daemon không tranh nhau một tên.
+
 ### Đồng bộ kho chung giữa các máy
 
 Kho (`~/.cchub/library`) là một git repo. Chỉ cần gắn nó với một repo private (ví dụ trên GitHub) là các máy dùng chung được.

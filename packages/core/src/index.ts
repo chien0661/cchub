@@ -14,3 +14,4 @@ export { run } from './exec.js';
 export * as claudeCli from './claudeCli.js';
 export * from './tasks.js';
 export * from './skillMeta.js';
+export * from './platform.js';

@@ -1,0 +1,24 @@
+name: windows
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+jobs:
+  native:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - name: psmux
+        run: choco install psmux -y --no-progress
+      - name: Claude Code (native)
+        run: irm https://claude.ai/install.ps1 | iex
+      - run: npm ci
+      - run: npm run build
+      - name: Windows tests
+        run: npx vitest run packages/core/src/windows.test.ts
+      - name: Daemon smoke test
+        run: node scripts/ci-daemon-smoke.mjs

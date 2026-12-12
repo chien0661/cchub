@@ -4,7 +4,7 @@
  * keeps the window away from session reconcile.
  */
 import { spawnSync } from 'node:child_process';
-import { loadConfig } from '@cchub/core';
+import { isWin, loadConfig, muxBinary } from '@cchub/core';
 
 export interface AuthStatus { loggedIn: boolean; email?: string; expiresAt?: string; method?: string; error?: string }
 export interface LoginStart { url?: string; error?: string; screen?: string }
@@ -12,7 +12,7 @@ export interface LoginResult { ok: boolean; screen: string; status?: AuthStatus 
 
 const SOCKET = 'cchub-auth';
 const NAME = 'login';
-const tmux = (...args: string[]) => spawnSync('tmux', ['-L', SOCKET, ...args], { encoding: 'utf8' });
+const tmux = (...args: string[]) => spawnSync(muxBinary(), ['-L', SOCKET, ...args], { encoding: 'utf8' });
 const screen = () => tmux('capture-pane', '-p', '-J', '-t', NAME, '-S', '-100').stdout ?? '';
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const sh = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
@@ -36,8 +36,10 @@ export function loginUrl(text: string): string | undefined {
 export async function authLoginStart(claude = loadConfig().claudeCommand, waitMs = 25_000): Promise<LoginStart> {
   tmux('kill-server');
   // BROWSER=true: never open a browser on this machine; the user signs in on their phone.
-  const cmd = `BROWSER=true ${sh(claude)} auth login; echo "[cchub-exit $?]"; sleep 900`;
-  const r = tmux('new-session', '-d', '-s', NAME, '-x', '400', '-y', '50', cmd);
+  const ps = (s: string) => `'${s.replace(/'/g, "''")}'`;
+  const r = isWin
+    ? tmux('new-session', '-d', '-s', NAME, '-x', '400', '-y', '50', 'powershell', '-NoProfile', '-Command', `& ${ps(claude)} auth login; Write-Output "[cchub-exit $LASTEXITCODE]"; Start-Sleep 900`)
+    : tmux('new-session', '-d', '-s', NAME, '-x', '400', '-y', '50', `BROWSER=true ${sh(claude)} auth login; echo "[cchub-exit $?]"; sleep 900`);
   if (r.status !== 0) return { error: (r.stderr || 'tmux failed').trim() };
   for (let t = 0; t < waitMs; t += 500) {
     await sleep(500);

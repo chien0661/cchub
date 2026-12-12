@@ -29,7 +29,8 @@ export const repoRoot = () => path.resolve(path.dirname(fileURLToPath(import.met
 
 function run(cmd: string, args: string[], cwd: string, timeoutMs: number): Promise<string> {
   return new Promise((resolve, reject) => {
-    execFile(cmd, args, { cwd, timeout: timeoutMs, maxBuffer: 16 << 20, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } }, (err, stdout, stderr) => {
+    // .cmd shims (npm on Windows) only start through a shell
+    execFile(cmd, args, { cwd, timeout: timeoutMs, maxBuffer: 16 << 20, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' }, shell: /\.cmd$/i.test(cmd) }, (err, stdout, stderr) => {
       if (err) {
         const tail = `${stdout}\n${stderr}`.trim().split('\n').slice(-8).join('\n');
         reject(new Error(`${cmd} ${args.join(' ')} failed${tail ? `:\n${tail}` : ''}`));
@@ -105,7 +106,10 @@ export function scheduleRestart(delayMs = 1500): void {
   setTimeout(() => {
     if (process.env.INVOCATION_ID) process.exit(75);
     const log = fs.openSync(path.join(paths.home, 'daemon.log'), 'a');
-    spawn('sh', ['-c', `sleep 2; exec "${process.execPath}" "${process.argv[1]}"`], { detached: true, stdio: ['ignore', log, log], env: process.env }).unref();
+    // a detached node waits 2 s (this process lets go of the port), then becomes the new daemon
+    // `node -e code file`: file is process.argv[1] of the new daemon, as for `node file`
+    const start = "setTimeout(() => import(require('node:url').pathToFileURL(process.argv[1]).href), 2000)";
+    spawn(process.execPath, ['-e', start, process.argv[1]], { detached: true, stdio: ['ignore', log, log], env: process.env, windowsHide: true }).unref();
     process.exit(0);
   }, delayMs).unref();
 }
