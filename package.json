@@ -7,7 +7,7 @@
     "packages/*"
   ],
   "scripts": {
-    "build": "tsc -b packages/core packages/daemon packages/cli && chmod +x packages/cli/dist/index.js",
+    "build": "tsc -b packages/core packages/daemon packages/cli && node -e \"require('fs').chmodSync('packages/cli/dist/index.js', 0o755)\"",
     "test": "vitest run",
     "cchub": "node packages/cli/dist/index.js"
   },

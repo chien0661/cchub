@@ -14,6 +14,8 @@ jobs:
         with: { node-version: 22, cache: npm }
       - name: psmux
         run: choco install psmux -y --no-progress
+      - name: Claude Code (native)
+        run: irm https://claude.ai/install.ps1 | iex
       - run: npm ci
       - run: npm run build
       - name: Windows tests

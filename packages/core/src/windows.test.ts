@@ -54,9 +54,29 @@ describe.skipIf(!win)('Windows native (psmux)', () => {
       await t.sendText('=s:w1', 'quit');
       expect(await until(() => t.windows().get('s:w1')?.dead === true)).toBe(true);
       t.killWindow('=s:w1');
-      expect(t.windows().has('s:w1')).toBe(false);
+      expect(await until(() => !t.windows().has('s:w1'), 10_000)).toBe(true);
     } finally {
       t.run('kill-server');
     }
   }, 90_000);
+
+  // CI installs the native claude.exe; it shows its first-run screen without a login
+  const claudeExe = path.join(os.homedir(), '.local', 'bin', 'claude.exe');
+  it.skipIf(!fs.existsSync(claudeExe))('launches the real claude.exe through launchSession', async () => {
+    const hub = await import('./index.js');
+    const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'cchub-proj-'));
+    hub.upsertProject({ name: 'winproj', path: repo, plugins: [], addedAt: '' });
+    const cfg = { ...hub.loadConfig(), claudeCommand: hub.defaultClaudeCommand(), tmuxSocket: `cchubwl${process.pid}` };
+    expect(cfg.claudeCommand).toBe(claudeExe);
+    const t = new hub.Tmux(cfg.tmuxSocket);
+    try {
+      const s = hub.launchSession(cfg, t, 'winproj', { title: 'win e2e' });
+      expect(await until(() => /Claude Code|Let's get started|trust/i.test(t.capture(s.target, 80)), 60_000)).toBe(true);
+      console.log(t.capture(s.target, 80));
+      expect(fs.existsSync(path.join(process.env.CCHUB_HOME!, 'bin', 'send-to-telegram.mjs'))).toBe(true);
+      expect(fs.readFileSync(path.join(process.env.CCHUB_HOME!, 'bin', 'send-to-telegram'), 'utf8')).toMatch(/^#!\/bin\/sh\nexec "[A-Z]:\//);
+    } finally {
+      t.run('kill-server');
+    }
+  }, 120_000);
 });
