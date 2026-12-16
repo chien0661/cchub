@@ -26,6 +26,7 @@ import type { AuthStatus } from './authlogin.js';
 import { formatTaskDetail, formatTaskList, formatTaskSummary, parseTaskArgs, STATUS_ICON, taskIdOfCommand } from './taskview.js';
 import { MirrorCoalescer, peerLine, type BoardInfo, type PeerInfo } from './bridge.js';
 import { limiter, rewriteReply, worthRewriting } from './friendly.js';
+import { replyContext, withReply } from './replyctx.js';
 import { MAX_CAPTION, planDelivery, type DeliveryResult, type OutFile, type OutKind, type OutMessage } from './outbox.js';
 
 type Log = (...a: unknown[]) => void;
@@ -1379,6 +1380,19 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
   });
 
   // Photos / files (optionally with a caption): save them and point Claude at the file.
+  /** The user's text plus what they replied to (quoted), with the replied image/file uploaded to the session's machine. */
+  async function replyText(m: any, text: string, s: FSession, node: NodeApi): Promise<string> {
+    const rc = replyContext(m);
+    let saved: string | undefined;
+    if (rc?.media && (rc.media.size ?? 0) <= 20 * 1024 * 1024) {
+      try {
+        const f = await downloadFile(bot, cfg.telegram.token!, rc.media.fileId, rc.media.name);
+        saved = await node.upload(s.id, f.name, f.data);
+      } catch (e: any) { log(`reply media for ${s.id}: ${e.message}`); }
+    }
+    return withReply(text, rc, saved);
+  }
+
   bot.on(['message:photo', 'message:document'], async (ctx) => {
     const s = inSession(ctx);
     if (!s) { if (!(await explainMissing(ctx))) await ctx.reply('Send files inside a session topic.'); return; }
@@ -1392,7 +1406,7 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
       const saved = await node.upload(s.id, f.name, f.data);
       const kind = m.photo ? 'an image' : 'a file';
       const text = `${m.caption?.trim() || `(no caption — look at ${kind} I sent)`}\n\n[The user attached ${kind} from Telegram: ${saved} — read it with the Read tool]`;
-      await node.send(s.id, text);
+      await node.send(s.id, await replyText(m, text, s, node));
       await ctx.react('👀').catch(() => {});
     } catch (e: any) {
       await ctx.reply(`❌ ${e.message}`);
@@ -1498,7 +1512,7 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
       return ctx.reply(`⚠ Your message was NOT sent: Claude is waiting on this dialog (typing would go into it):\n${pre(dialogText(screen))}\nAnswer with the buttons (↑ ↓ ↵, numbers, ⎋ Esc to close it), then send your message again.`, { reply_markup: dialogKeys(), parse_mode: 'HTML' });
     }
     try {
-      const r: any = await node.send(s.id, ctx.message.text);
+      const r: any = await node.send(s.id, await replyText(ctx.message, ctx.message.text, s, node));
       await ctx.react('👀').catch(() => {});
       if (r?.queued) await ctx.reply('⏳ Claude is still starting; your message is queued and goes in as soon as it is ready.');
     } catch (e: any) {
