@@ -153,8 +153,9 @@ export function uiHandler(deps: UiDeps, host: string, auth = uiAuth) {
     ['GET', /^\/api\/resources$/, () => deps.resources()],
     ['POST', /^\/api\/machines$/, (b) => {
       const name = String(b.name ?? '').trim();
-      if (fleet.nodes.has(name) && loadConfig().hub?.machines[name]) throw new UiError(409, `${name} already exists: use "new token" on it`);
+      if (loadConfig().hub?.machines[name] || name === fleet.localMachine) throw new UiError(409, `${name} already exists: use "new token" on it`);
       const r = addMachine(name);
+      if (!fleet.nodes.has(name)) fleet.add(new RemoteNode(name)); // listed (offline) until it joins
       deps.log(`ui: added machine ${name}`);
       return { machine: name, command: r.command };
     }],

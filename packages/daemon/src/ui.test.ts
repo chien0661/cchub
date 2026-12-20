@@ -86,6 +86,9 @@ describe('web UI', () => {
       expect(add.headers['cache-control']).toBe('no-store');
       expect(JSON.parse(add.body).command).toMatch(/^cchub node join ws:\/\/127\.0\.0\.1:47999 x1 \S{30,}$/);
       expect(loadConfig().hub!.machines.x1).toBeTruthy();
+      const listed = JSON.parse((await req('GET', '/api/state', { cookie })).body).machines.find((m: any) => m.machine === 'x1');
+      expect(listed).toMatchObject({ online: false, local: false });
+      expect((await req('POST', '/api/machines', { cookie, body: { name: 'x1' } })).status).toBe(409);
       expect((await req('POST', '/api/machines', { cookie, body: { name: 'Bad Name' } })).status).toBe(400);
     } finally { server.close(); }
   });

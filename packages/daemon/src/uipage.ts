@@ -140,7 +140,7 @@ function render() {
 function joinHtml(r, title) {
   return '<h3>' + esc(title) + '</h3><p>Chạy lệnh này trên máy <b>' + esc(r.machine) + '</b> (đã cài cchub). Lệnh chứa token: <b>chỉ hiện một lần</b>, đừng gửi lên nhóm chat.</p>'
     + '<pre id="cmd">' + esc(r.command) + '</pre><div class="actions"><button class="pri" id="copy">Sao chép</button><button id="close">Đóng</button></div>'
-    + '<p class="mut">Chưa cài cchub: Linux/WSL xem README mục "Thêm máy"; Windows không WSL xem mục "Windows chạy thẳng". Cài xong thì chạy lệnh trên.</p>';
+    + '<p class="mut">Chưa cài cchub: Linux/WSL xem README mục "Nhiều máy: hub + node"; Windows không WSL xem mục "Windows chạy thẳng". Cài xong thì chạy lệnh trên.</p>';
 }
 function bindJoin() {
   $('#copy').onclick = async () => { try { await navigator.clipboard.writeText($('#cmd').textContent); toast('Đã sao chép'); } catch { const r = document.createRange(); r.selectNodeContents($('#cmd')); getSelection().removeAllRanges(); getSelection().addRange(r); toast('Bấm giữ để sao chép'); } };
