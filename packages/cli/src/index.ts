@@ -525,9 +525,7 @@ function tailscaleIp(): string | undefined {
   try { return execFileSync('tailscale', ['ip', '-4'], { encoding: 'utf8' }).trim().split('\n')[0] || undefined; }
   catch { return undefined; }
 }
-function checkMachineName(name: string) {
-  if (!hub.MACHINE_RE.test(name)) throw new Error('machine name: lowercase letters, digits and "-", max 32 chars (e.g. win-office)');
-}
+const checkMachineName = hub.checkMachineName;
 
 const hb = program.command('hub').description('This machine runs the Telegram bot for other machines (nodes dial in)');
 hb.command('init').description('Accept node connections (default: on the Tailscale IP)')
@@ -549,22 +547,12 @@ hb.command('init').description('Accept node connections (default: on the Tailsca
   }));
 hb.command('add-machine <name>').description('Create a token for a machine and print its join command')
   .action(act((name: string) => {
-    checkMachineName(name);
-    const cfg = hub.loadConfig();
-    if (!cfg.hub) throw new Error('run cchub hub init first');
-    if (name === cfg.machine) throw new Error(`"${name}" is this hub's own name`);
-    const token = hub.newMachineToken();
-    const again = !!cfg.hub.machines[name];
-    cfg.hub.machines[name] = { tokenHash: hub.hashToken(token), addedAt: new Date().toISOString() };
-    hub.saveConfig(cfg);
-    console.log(c.ok(`${again ? 'new token for' : 'added'} ${name}`) + (again ? c.dim(' (the old token no longer works)') : ''));
-    console.log(`on ${name} run (shown once, keep it secret):\n\n  cchub node join ws://${cfg.hub.host}:${cfg.hub.port} ${name} ${token}\n`);
+    const r = hub.addMachine(name);
+    console.log(c.ok(`${r.replaced ? 'new token for' : 'added'} ${name}`) + (r.replaced ? c.dim(' (the old token no longer works after a daemon restart)') : ''));
+    console.log(`on ${name} run (shown once, keep it secret):\n\n  ${r.command}\n`);
   }));
 hb.command('remove-machine <name>').description('Revoke a machine').action(act(async (name: string) => {
-  const cfg = hub.loadConfig();
-  if (!cfg.hub?.machines[name]) throw new Error(`unknown machine ${name}`);
-  delete cfg.hub.machines[name];
-  hub.saveConfig(cfg);
+  hub.removeMachine(name);
   console.log(`removed ${name}`);
   await restartIfRunning();
 }));
@@ -592,6 +580,11 @@ program.command('upgrade').description('Upgrade cchub on every machine of the fl
   const list = await d.api<any[]>('POST', '/api/upgrade', { force: !!o.force });
   const { formatUpdate } = await import('@cchub/daemon/dist/selfupdate.js' as any);
   console.log(list.map(formatUpdate).join('\n\n'));
+}));
+
+program.command('ui').description('Print a one-time login link to the web UI (hub)').action(act(async () => {
+  const r = await d.api<{ url: string }>('POST', '/api/ui/link');
+  console.log(`${r.url}\n${c.dim('single use, valid 10 minutes')}`);
 }));
 
 program.command('res').alias('resources').description('CPU, RAM, swap and disk use of every machine').action(act(async () => {

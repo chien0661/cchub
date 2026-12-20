@@ -304,6 +304,21 @@ export class Fleet extends EventEmitter<FleetEvents> {
   }
 
   add<T extends NodeApi>(n: T): T { this.nodes.set(n.machine, n); return n; }
+  /** Close a remote machine's live link (its token was revoked or replaced); it must reconnect with a valid token. */
+  disconnect(machine: string): boolean {
+    const n = this.nodes.get(machine);
+    if (!(n instanceof RemoteNode) || !n.peer) return false;
+    n.peer.ws.terminate();
+    return true;
+  }
+  /** Forget a remote machine (revoked): close its link and remove it from the fleet. */
+  drop(machine: string): void {
+    const n = this.nodes.get(machine);
+    if (!(n instanceof RemoteNode)) return;
+    this.disconnect(machine);
+    this.nodes.delete(machine);
+    this.emit('machine', n);
+  }
 
   node(machine: string): NodeApi {
     const n = this.nodes.get(machine);

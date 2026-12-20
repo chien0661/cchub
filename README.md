@@ -182,6 +182,19 @@ cchub hub add-machine win            # in ra lệnh join kèm token, chỉ hiệ
 cchub hub machines                   # xem máy nào đang online
 ```
 
+### Trang web quản lý (hub)
+
+Hub mở một trang web trên IP Tailscale của nó, cổng `47823` (đổi bằng `"uiPort"` trong `~/.cchub/config.json`, `0` để tắt).
+Không bao giờ mở ra `0.0.0.0`: điện thoại/máy tính phải bật Tailscale.
+
+- Đăng nhập: gõ `/ui` trong Telegram (hoặc `cchub ui` trên hub) để nhận link dùng một lần, hết hạn sau 10 phút.
+  Link đặt cookie đăng nhập 30 ngày (giữ qua các lần daemon khởi động lại).
+- Tab **Máy**: online/offline, CPU/RAM/đĩa (đĩa ≥95% báo đỏ), **+ Thêm máy** (tạo token và lệnh `cchub node join`,
+  chỉ hiện một lần), **Token mới** (token cũ hết hiệu lực, máy bị ngắt ngay), **Thu hồi**, **Cập nhật**, **+ Session**.
+- Tab **Session**: mọi session của mọi máy; xem màn hình, bấm phím (↑ ↓ Enter Esc 1 2 3) cho hộp thoại, nhắn cho Claude,
+  Resume, Esc, Tắt.
+- Token của node không bao giờ gửi qua Telegram hay ghi vào log.
+
 ### Cài node trên Windows (WSL2)
 
 1. PowerShell (admin): `wsl --install -d Ubuntu`, khởi động lại máy.
