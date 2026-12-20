@@ -124,4 +124,7 @@ async function main() {
   process.on('SIGINT', stop);
 }
 
+// one stray promise (a Telegram or network call) must not take every session's daemon down
+process.on('unhandledRejection', (e: any) => log('unhandled rejection:', e?.stack ?? e));
+
 main().catch((e) => { console.error(e); process.exit(1); });

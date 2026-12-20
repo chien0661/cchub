@@ -481,8 +481,8 @@ export function writeBridgeSettings(cfg: HubConfig): string {
   // absolute node path: the session's PATH may not have the daemon's node (nvm)
   if (isWin) {
     // Claude's Bash tool on Windows is Git Bash: a sh wrapper (forward-slash paths) around the node script
-    fs.writeFileSync(`${sendScriptFile()}.mjs`, sendScript(paths.config));
-    fs.writeFileSync(sendScriptFile(), `#!/bin/sh\nexec "${posixPath(process.execPath)}" "${posixPath(sendScriptFile())}.mjs" "$@"\n`, { mode: 0o755 });
+    fs.writeFileSync(`${sendScriptFile()}.cjs`, sendScript(paths.config));
+    fs.writeFileSync(sendScriptFile(), `#!/bin/sh\nexec "${posixPath(process.execPath)}" "${posixPath(sendScriptFile())}.cjs" "$@"\n`, { mode: 0o755 });
   } else fs.writeFileSync(sendScriptFile(), `#!${process.execPath}\n${sendScript(paths.config)}`, { mode: 0o755 });
   fs.chmodSync(sendScriptFile(), 0o755);
   fs.writeFileSync(guardScriptFile(), `#!/usr/bin/env node\n${guardScript(bridgeClaimsModule())}`, { mode: 0o755 });
@@ -716,6 +716,8 @@ export function externalSessions(ownedClaudeIds: Set<string> = new Set()): Exter
  * A process is the session's own when it was started with CCHub's --settings or carries that session's CCHUB_SESSION.
  */
 export function duplicateProcesses(live: Map<string, string>): (ExternalSession & { duplicateOf: string })[] {
+  // Windows has no /proc to tell CCHub's own claude.exe from an outside copy: every session would look duplicated.
+  if (isWin) return [];
   const out: (ExternalSession & { duplicateOf: string })[] = [];
   for (const p of claudeProcesses()) {
     const owner = live.get(p.sessionId);

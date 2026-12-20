@@ -12,14 +12,14 @@ export interface LoginResult { ok: boolean; screen: string; status?: AuthStatus 
 
 const SOCKET = 'cchub-auth';
 const NAME = 'login';
-const tmux = (...args: string[]) => spawnSync(muxBinary(), ['-L', SOCKET, ...args], { encoding: 'utf8' });
+const tmux = (...args: string[]) => spawnSync(muxBinary(), ['-L', SOCKET, ...args], {windowsHide: true,  encoding: 'utf8' });
 const screen = () => tmux('capture-pane', '-p', '-J', '-t', NAME, '-S', '-100').stdout ?? '';
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const sh = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 const tail = (s: string, n = 12) => s.split('\n').map((l) => l.trimEnd()).filter(Boolean).slice(-n).join('\n');
 
 export function authStatus(claude = loadConfig().claudeCommand): AuthStatus {
-  const r = spawnSync(claude, ['auth', 'status'], { encoding: 'utf8', timeout: 30_000 });
+  const r = spawnSync(claude, ['auth', 'status'], {windowsHide: true,  encoding: 'utf8', timeout: 30_000 });
   try {
     const j = JSON.parse(r.stdout);
     return { loggedIn: !!j.loggedIn, email: j.email, expiresAt: j.loginExpiresAt, method: j.authMethod };

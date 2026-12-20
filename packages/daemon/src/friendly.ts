@@ -39,7 +39,7 @@ export function rewriteReply(text: string, opts: FriendlyOptions): Promise<strin
     let child: ReturnType<typeof spawn>;
     try {
       // own process group, so a timeout also stops anything it started
-      child = spawn(opts.command, args, { stdio: ['pipe', 'pipe', 'ignore'], detached: true, env: { ...process.env, CCHUB_SESSION: '' } });
+      child = spawn(opts.command, args, { windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'], detached: true, env: { ...process.env, CCHUB_SESSION: '' } });
     } catch { return resolve(undefined); }
     const timer = setTimeout(() => {
       try { process.kill(-child.pid!, 'SIGKILL'); } catch { child.kill('SIGKILL'); }

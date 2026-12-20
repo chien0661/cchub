@@ -101,6 +101,6 @@ function regenerateDashboard(projectDir: string): void {
   const utils = path.join(paths.plugins, 'cw-core', 'scripts', 'lib', 'task-utils.js');
   if (!fs.existsSync(utils)) return;
   try {
-    execFileSync(process.execPath, ['-e', `require(${JSON.stringify(utils)}).regenerateIndexFile()`], { cwd: projectDir, timeout: 30_000, stdio: 'ignore' });
+    execFileSync(process.execPath, ['-e', `require(${JSON.stringify(utils)}).regenerateIndexFile()`], {windowsHide: true,  cwd: projectDir, timeout: 30_000, stdio: 'ignore' });
   } catch { /* the dashboard is a convenience */ }
 }
