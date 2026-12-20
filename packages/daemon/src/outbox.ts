@@ -73,7 +73,7 @@ export function planDelivery(files: OutFile[]): OutFile[][] {
 /** Only a hit is cached: installing ffmpeg later works without restarting the daemon. */
 let ffmpegFound = false;
 function ffmpeg(): string | null {
-  if (!ffmpegFound) ffmpegFound = spawnSync('ffmpeg', ['-version'], { stdio: 'ignore' }).status === 0;
+  if (!ffmpegFound) ffmpegFound = spawnSync('ffmpeg', ['-version'], {windowsHide: true,  stdio: 'ignore' }).status === 0;
   return ffmpegFound ? 'ffmpeg' : null;
 }
 
@@ -89,7 +89,7 @@ function toMp4(src: string, notes: string[]): string | undefined {
   const dest = path.join(dir, `${Date.now()}-${path.basename(src, path.extname(src))}.mp4`);
   const r = spawnSync(bin, ['-y', '-loglevel', 'error', '-i', src, '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '28',
     '-pix_fmt', 'yuv420p', '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2', '-movflags', '+faststart', '-c:a', 'aac', dest],
-  { encoding: 'utf8', timeout: 10 * 60_000 });
+  { encoding: 'utf8', timeout: 10 * 60_000, windowsHide: true });
   if (r.status !== 0 || !fs.existsSync(dest)) {
     notes.push(`${path.basename(src)}: MP4 conversion failed, sent as a file (${(r.stderr || r.error?.message || '').trim().slice(0, 200)})`);
     return undefined;

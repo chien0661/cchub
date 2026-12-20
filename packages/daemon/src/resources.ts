@@ -65,7 +65,7 @@ export function parseDf(out: string): DiskUse[] {
 
 function disks(): DiskUse[] {
   try {
-    return parseDf(execFileSync('df', ['-kPT'], { encoding: 'utf8', timeout: 10_000, stdio: ['ignore', 'pipe', 'ignore'] }));
+    return parseDf(execFileSync('df', ['-kPT'], {windowsHide: true,  encoding: 'utf8', timeout: 10_000, stdio: ['ignore', 'pipe', 'ignore'] }));
   } catch (e: any) {
     // df exits non-zero when one mount fails (e.g. a stale network drive) but still prints the rest
     if (typeof e?.stdout === 'string' && e.stdout) return parseDf(e.stdout);

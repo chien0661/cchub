@@ -30,7 +30,7 @@ export const repoRoot = () => path.resolve(path.dirname(fileURLToPath(import.met
 function run(cmd: string, args: string[], cwd: string, timeoutMs: number): Promise<string> {
   return new Promise((resolve, reject) => {
     // .cmd shims (npm on Windows) only start through a shell
-    execFile(cmd, args, { cwd, timeout: timeoutMs, maxBuffer: 16 << 20, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' }, shell: /\.cmd$/i.test(cmd) }, (err, stdout, stderr) => {
+    execFile(cmd, args, { cwd, windowsHide: true, timeout: timeoutMs, maxBuffer: 16 << 20, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' }, shell: /\.cmd$/i.test(cmd) }, (err, stdout, stderr) => {
       if (err) {
         const tail = `${stdout}\n${stderr}`.trim().split('\n').slice(-8).join('\n');
         reject(new Error(`${cmd} ${args.join(' ')} failed${tail ? `:\n${tail}` : ''}`));

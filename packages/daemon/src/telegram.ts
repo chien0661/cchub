@@ -1724,6 +1724,20 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
     try { fs.unlinkSync(noticeFile()); } catch { /* gone */ }
     void bot.api.sendMessage(notice.chat, notice.text, notice.thread ? { message_thread_id: notice.thread } : {}).catch(() => {});
   }
-  void bot.start({ drop_pending_updates: false, onStart: () => log(`telegram: @${me.username} polling, chat ${chatId() ?? '(not bound: /bind in a forum group)'}`) });
+  // A failed getUpdates (409: another machine polls this bot, network...) must not take the daemon down: retry.
+  void (async () => {
+    let conflict = false;
+    for (;;) {
+      try {
+        await bot.start({ drop_pending_updates: false, onStart: () => { conflict = false; log(`telegram: @${me.username} polling, chat ${chatId() ?? '(not bound: /bind in a forum group)'}`); } });
+        return; // bot.stop()
+      } catch (e: any) {
+        const is409 = e?.error_code === 409;
+        if (!(is409 && conflict)) log(is409 ? 'telegram: another machine is polling this bot (409); only one hub may run it. Retrying every 30s' : `telegram polling failed: ${e?.message ?? e}; retrying in 30s`);
+        conflict = is409;
+        await new Promise((r) => setTimeout(r, 30_000));
+      }
+    }
+  })();
   return bot;
 }

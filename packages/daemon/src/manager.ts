@@ -571,7 +571,7 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
    */
   private watchBridges(wins: Map<string, { pid?: number }>): void {
     if (process.platform === 'win32') return;
-    const r = execFileSync('ps', ['-eo', 'pid=,ppid=,args='], { encoding: 'utf8', timeout: 10_000, maxBuffer: 16 << 20 });
+    const r = execFileSync('ps', ['-eo', 'pid=,ppid=,args='], {windowsHide: true,  encoding: 'utf8', timeout: 10_000, maxBuffer: 16 << 20 });
     const procs = parsePs(r);
     for (const s of this.sessions.values()) {
       if (s.status !== 'idle' && s.status !== 'working') continue;
