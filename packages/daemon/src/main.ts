@@ -11,6 +11,7 @@ import { startHub } from './hub.js';
 import { readResources, type Resources } from './resources.js';
 import { scheduleRestart, selfUpdate } from './selfupdate.js';
 import { startLink, type LinkHandle } from './link.js';
+import { startUi, uiLoginLink } from './ui.js';
 
 const log = (...a: unknown[]) => console.log(new Date().toISOString(), ...a);
 
@@ -81,17 +82,17 @@ async function main() {
   });
 
   // update cchub: on a hub every machine (this one last), on a node just this one
-  const update = route('POST', '/api/upgrade', async (_r, body) => {
-    const force = !!body?.force;
+  const upgradeAll = async (force: boolean) => {
     if (link) { const r = await selfUpdate({ restart: true, force }); return [{ ...r, machine: cfg.machine }]; }
     const results = await fleet.updateAll({ force });
     const local = results.find((r) => r.machine === cfg.machine);
     if (local && !local.error && local.commits?.length) { local.restarting = true; scheduleRestart(); }
     return results;
-  });
+  };
+  const update = route('POST', '/api/upgrade', (_r, body) => upgradeAll(!!body?.force));
 
   // CPU / memory / disk of every machine (just this one on a node)
-  const resources = route('GET', '/api/resources', async () => {
+  const readAll = async () => {
     const list = link ? [fleet.nodes.get(cfg.machine) ?? null] : [...fleet.nodes.values()];
     return Promise.all(list.map(async (n): Promise<Resources> => {
       if (!n) return { ...(await readResources()), machine: cfg.machine };
@@ -99,9 +100,30 @@ async function main() {
       try { return { ...(await n.resources()), machine: n.machine }; }
       catch (e: any) { return { machine: n.machine, error: /unknown method/.test(e.message) ? 'cchub there is too old — update it' : e.message } as Resources; }
     }));
-  });
+  };
+  const resources = route('GET', '/api/resources', readAll);
 
-  const server = createServer(cfg, mgr, [machines, libraryPushed, fleetProjects, fleetSessions, fleetScreen, fleetCreate, resources, update]);
+  // web UI (hub only): machines, join tokens, sessions
+  const uiLink = route('POST', '/api/ui/link', () => {
+    const url = uiLoginLink();
+    if (!url) throw new HttpError(409, link ? 'the web UI runs on the hub, not on a node' : 'web UI is off: needs `cchub hub init` (and uiPort not 0)');
+    return { url };
+  });
+  if (!link && cfg.hub) {
+    await startUi({
+      fleet, log,
+      resources: readAll,
+      upgrade: async (machine, force) => {
+        if (!machine) return upgradeAll(force);
+        const n = fleet.nodes.get(machine);
+        if (!n) throw new HttpError(404, `unknown machine ${machine}`);
+        if (n.local) { const r = await selfUpdate({ restart: false, force }); if (!r.error && r.commits?.length) { r.restarting = true; scheduleRestart(); } return [{ ...r, machine }]; }
+        return [{ ...(await n.selfUpdate({ restart: true, force })), machine }];
+      },
+    });
+  }
+
+  const server = createServer(cfg, mgr, [uiLink, machines, libraryPushed, fleetProjects, fleetSessions, fleetScreen, fleetCreate, resources, update]);
   server.listen(cfg.port, '127.0.0.1', () => log(`cchub daemon "${cfg.machine}" on 127.0.0.1:${cfg.port}, ${mgr.list().length} session(s)`));
   server.on('error', (e: any) => {
     log(e.code === 'EADDRINUSE' ? `port ${cfg.port} in use: another daemon running?` : e.message);

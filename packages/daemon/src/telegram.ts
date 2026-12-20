@@ -27,6 +27,7 @@ import { formatTaskDetail, formatTaskList, formatTaskSummary, parseTaskArgs, STA
 import { MirrorCoalescer, peerLine, type BoardInfo, type PeerInfo } from './bridge.js';
 import { limiter, rewriteReply, worthRewriting } from './friendly.js';
 import { replyContext, withReply } from './replyctx.js';
+import { uiLoginLink } from './ui.js';
 import { MAX_CAPTION, planDelivery, type DeliveryResult, type OutFile, type OutKind, type OutMessage } from './outbox.js';
 
 type Log = (...a: unknown[]) => void;
@@ -103,6 +104,7 @@ export const BOT_COMMANDS = [
   { command: 'sessions', description: 'List sessions and their state' },
   { command: 'new', description: 'Start Claude: /new [machine:]<project> [wt] [mode=plan]' },
   { command: 'usage', description: 'Claude plan usage (5h / week)' },
+  { command: 'ui', description: '🌐 Web UI login link (machines, tokens, sessions)' },
   { command: 'login', description: 'Claude sign-in: status, or /login [machine] to sign in again' },
   { command: 'upgrade', description: 'Upgrade cchub everywhere (git pull, build, restart) · /upgrade force' },
   { command: 'res', description: 'CPU, RAM and disk of every machine' },
@@ -140,6 +142,7 @@ In the General topic:
   /usage — Claude plan usage (5h session, week) on every machine — works in any topic
   /login — Claude sign-in state of every machine; /login <machine> (or in a session topic: that machine) signs in again: open the link, then send the code here
   /res — CPU, RAM, swap and disk use of every machine — works in any topic
+  /ui — one-time login link to the web UI (open it with Tailscale on)
   /upgrade — upgrade cchub on every machine (git pull, build, restart the daemon; sessions keep running)
   /upgrade force — same, but a checkout with local changes or on another branch is stashed and switched to master
     (also runs by itself every hour on machines with no busy session; telegram.autoUpdate in config.json = minutes, 0 = off)
@@ -1055,6 +1058,12 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
   }
   setTimeout(() => void authTick().catch((e) => log('auth check:', e.message)), 10 * 60_000).unref();
   setInterval(() => void authTick().catch((e) => log('auth check:', e.message)), 6 * 3600_000).unref();
+
+  cmd('ui', async (ctx) => {
+    const url = uiLoginLink();
+    if (!url) return ctx.reply('Web UI is off: it runs on the hub after `cchub hub init` (uiPort not 0).');
+    return ctx.reply(`🌐 <a href="${url}">Open CCHub web UI</a>\nOne-time link, valid 10 minutes. Needs Tailscale on this device.\n<code>${url}</code>`, { parse_mode: 'HTML', link_preview_options: { is_disabled: true } });
+  });
 
   cmd('res', async (ctx) => {
     const results = await Promise.all(nodes().map(async (n): Promise<Resources> => {

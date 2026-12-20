@@ -52,6 +52,8 @@ export interface HubConfig {
   bridgeMaxTurns?: number;
   hub?: HubServerConfig;
   link?: LinkConfig;
+  /** Web UI on the hub (cchub ui): port on the hub's address. 0 turns it off. Default 47823. */
+  uiPort?: number;
 }
 
 export const HUB_PORT = 47822;
@@ -90,6 +92,34 @@ export const hashToken = (t: string) => crypto.createHash('sha256').update(t).di
 export const newMachineToken = () => crypto.randomBytes(32).toString('base64url');
 /** Machine names end up in session keys ("<machine>:<id>") and topic titles. */
 export const MACHINE_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
+
+export function checkMachineName(name: string): void {
+  if (!MACHINE_RE.test(name)) throw new Error('machine name: lowercase letters, digits and "-", max 32 chars (e.g. win-office)');
+}
+
+/** The command a node runs to join this hub. */
+export const joinCommand = (hub: HubServerConfig, name: string, token: string) => `cchub node join ws://${hub.host}:${hub.port} ${name} ${token}`;
+
+/** Create (or replace) a machine's token on the hub. The token is returned once and only its hash is stored. */
+export function addMachine(name: string): { token: string; command: string; replaced: boolean } {
+  checkMachineName(name);
+  const cfg = loadConfig();
+  if (!cfg.hub) throw new Error('run cchub hub init first');
+  if (name === cfg.machine) throw new Error(`"${name}" is this hub's own name`);
+  const token = newMachineToken();
+  const replaced = !!cfg.hub.machines[name];
+  cfg.hub.machines[name] = { tokenHash: hashToken(token), addedAt: new Date().toISOString() };
+  saveConfig(cfg);
+  return { token, command: joinCommand(cfg.hub, name, token), replaced };
+}
+
+/** Revoke a machine's token. The caller drops its live link (Fleet.drop) or restarts the daemon. */
+export function removeMachine(name: string): void {
+  const cfg = loadConfig();
+  if (!cfg.hub?.machines[name]) throw new Error(`unknown machine ${name}`);
+  delete cfg.hub.machines[name];
+  saveConfig(cfg);
+}
 
 /** AskUserQuestion wait on Telegram (seconds): never shorter than the Allow/Deny wait. */
 export const questionTimeout = (cfg: { telegram: { permissionTimeout: number; questionTimeout?: number } }) =>
