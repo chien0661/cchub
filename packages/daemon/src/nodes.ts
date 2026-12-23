@@ -6,7 +6,7 @@
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
-import { bridgeName, findProject, getTask, isBroadcast, listProjects, listTasks, paths, sessionIdOfPeer, setTaskStatus, type BridgeMessage, type ExternalSession, type NewSessionOptions, type RemotePeer, type Session, type TaskInfo } from '@cchub/core';
+import { bridgeName, loadConfig, findProject, getTask, isBroadcast, listProjects, listTasks, paths, sessionIdOfPeer, setTaskStatus, type BridgeMessage, type ExternalSession, type NewSessionOptions, type RemotePeer, type Session, type TaskInfo } from '@cchub/core';
 import { oneLine, type BoardInfo, type ClaimEvent, type PeerInfo, type PeerMessage, type RelayEvent } from './bridge.js';
 import type { AdoptOptions, CreatedSession, DuplicateEvent, PermissionDecision, SessionManager } from './manager.js';
 import type { Peer } from './rpc.js';
@@ -14,6 +14,7 @@ import { runLibraryPull, type PullSummary } from './libsync.js';
 import { planUsage, type PlanUsage } from './usage.js';
 import { readResources, type Resources } from './resources.js';
 import { selfUpdate, type UpdateOptions, type UpdateResult } from './selfupdate.js';
+import { recapTranscript } from './recap.js';
 import { claudeUpdate, claudeVersion, type ClaudeUpdateResult } from './claudeupdate.js';
 import { authLoginCode, authLoginStart, authStatus, type AuthStatus, type LoginResult, type LoginStart } from './authlogin.js';
 import { prepareFiles, type DeliveryResult, type OutFile, type OutMessage } from './outbox.js';
@@ -69,6 +70,8 @@ export interface NodeApi {
   /** Claude sign-in state of that machine. */
   authStatus(): Promise<AuthStatus>;
   claudeVersion(): Promise<string | undefined>;
+  /** Short catch-up summary of session `id` from its transcript. */
+  recap(id: string): Promise<string>;
   claudeUpdate(): Promise<ClaudeUpdateResult>;
   /** Start `claude auth login` there; returns the sign-in URL. */
   authLogin(): Promise<LoginStart>;
@@ -90,7 +93,7 @@ export interface NodeApi {
 }
 
 /** Methods a hub may invoke on a node over the link. */
-export const NODE_METHODS = ['projects', 'tasks', 'setTaskStatus', 'create', 'send', 'keys', 'interrupt', 'screen', 'kill', 'resume', 'trust', 'upload', 'libraryPull', 'fetchFile', 'externals', 'adopt', 'usage', 'resources', 'setMode', 'setModel', 'selfUpdate', 'authStatus', 'claudeVersion', 'claudeUpdate', 'authLogin', 'authCode', 'peers', 'board', 'mute', 'stopDuplicate', 'relayIn', 'relayFailed', 'setRemotePeers'] as const;
+export const NODE_METHODS = ['projects', 'tasks', 'setTaskStatus', 'create', 'send', 'keys', 'interrupt', 'screen', 'kill', 'resume', 'trust', 'upload', 'libraryPull', 'fetchFile', 'externals', 'adopt', 'usage', 'resources', 'setMode', 'setModel', 'selfUpdate', 'authStatus', 'claudeVersion', 'claudeUpdate', 'recap', 'authLogin', 'authCode', 'peers', 'board', 'mute', 'stopDuplicate', 'relayIn', 'relayFailed', 'setRemotePeers'] as const;
 
 function projectDir(name: string): string {
   const p = findProject(name);
@@ -142,6 +145,7 @@ export class LocalNode implements NodeApi {
   usage() { return planUsage(); }
   async authStatus() { return authStatus(); }
   claudeVersion() { return claudeVersion(); }
+  recap(id: string) { const s = this.mgr.get(id); return recapTranscript(s.transcriptPath, loadConfig().claudeCommand, loadConfig().telegram.friendlyModel ?? 'haiku'); }
   claudeUpdate() { return claudeUpdate(); }
   authLogin() { return authLoginStart(); }
   authCode(code: string) { return authLoginCode(code); }
@@ -194,6 +198,7 @@ export class RemoteNode implements NodeApi {
   usage() { return this.call<PlanUsage>('usage', [], 30_000); }
   authStatus() { return this.call<AuthStatus>('authStatus', [], 40_000); }
   claudeVersion() { return this.call<string | undefined>('claudeVersion', [], 40_000); }
+  recap(id: string) { return this.call<string>('recap', [id], 150_000); }
   claudeUpdate() { return this.call<ClaudeUpdateResult>('claudeUpdate', [], 6 * 60_000); }
   authLogin() { return this.call<LoginStart>('authLogin', [], 60_000); }
   authCode(code: string) { return this.call<LoginResult>('authCode', [code], 90_000); }

@@ -133,6 +133,8 @@ export const BOT_COMMANDS = [
   { command: 'resume', description: 'Restart an exited session' },
   { command: 'mode', description: 'Permission mode: /mode bypass|acceptEdits|auto|plan|default' },
   { command: 'model', description: 'Model of this session: /model opus|sonnet|haiku|fable|default' },
+  { command: 'recap', description: 'Catch up: goal, status, decisions, what needs you (pinned)' },
+  { command: 'pending', description: 'Open questions/approvals waiting for you, with links' },
   { command: 'reload', description: 'Restart Claude on the same conversation (reload skills/plugins/MCP)' },
   { command: 'kill', description: 'End this session' },
   { command: 'projects', description: 'Registered projects' },
@@ -176,6 +178,8 @@ In General:
   /resume — restart an exited session   /kill — end it
   /mode [bypass|acceptEdits|auto|plan|default] — switch permission mode (restarts on the same conversation)
   /model [opus|sonnet|haiku|fable|default] — switch this session's model (restarts on the same conversation)
+  /recap — short catch-up of a long session (goal, status, decisions, what needs you), pinned at the top
+  /pending — questions and approvals still waiting for you, with links (open ones are also pinned)
   /tasks [project] [all|done|todo|<status>|bug|high] [by type|priority] — tasks grouped by status; tap an id to change status or start a session on it
   /projmode [mode|off] — default mode for new sessions of this project (also: /projmode machine:project mode)
   /reload — Claude quits and resumes the same conversation, loading skills/plugins/MCP again (when idle)
@@ -328,24 +332,36 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
     if (!chat || !thread) return undefined;
     return safe('send', () => bot.api.sendMessage(chat, text, { message_thread_id: thread, ...extra } as any));
   }
+  /** Pinned messages stay at the top of the topic, so open questions do not scroll away (needs "Pin messages"). */
+  const pin = (msgId: number | undefined) => { const c = chatId(); if (c && msgId) void bot.api.pinChatMessage(c, msgId, { disable_notification: true }).catch(() => {}); };
+  const unpin = (msgId: number | undefined) => { const c = chatId(); if (c && msgId) void bot.api.unpinChatMessage(c, msgId).catch(() => {}); };
+  /** Link to a message in a topic (private supergroup links). */
+  const msgLink = (thread: number | undefined, msgId: number | undefined) => {
+    const c = chatId();
+    return c && msgId ? `https://t.me/c/${String(c).replace(/^-100/, '')}/${thread ? `${thread}/` : ''}${msgId}` : undefined;
+  };
 
   /** `last` (e.g. buttons) goes on the final message only. */
-  async function postLong(s: FSession, text: string, prefix = '', extra: Record<string, unknown> = {}, last: Record<string, unknown> = {}) {
+  /** Post a long text in parts; returns the id of the first message sent. */
+  async function postLong(s: FSession, text: string, prefix = '', extra: Record<string, unknown> = {}, last: Record<string, unknown> = {}): Promise<number | undefined> {
     const chat = chatId();
     const thread = state.topics[keyOf(s)];
     if (!chat || !thread) return;
     if (text.length > MAX * 4) {
-      await safe('document', () => bot.api.sendDocument(chat, new InputFile(Buffer.from(text), `reply-${s.id}.md`), { message_thread_id: thread, caption: `${prefix}(long reply attached)`, ...last }));
-      return;
+      const d = await safe('document', () => bot.api.sendDocument(chat, new InputFile(Buffer.from(text), `reply-${s.id}.md`), { message_thread_id: thread, caption: `${prefix}(long reply attached)`, ...last }));
+      return d?.message_id;
     }
+    let first: number | undefined;
     // Markdown -> Telegram HTML; if Telegram rejects the HTML, the same part goes out as plain text
     const parts = chunkMarkdown(text, MAX);
     for (let i = 0; i < parts.length; i++) {
       const head = i === 0 ? prefix : '';
       const opts = i === parts.length - 1 ? { ...extra, ...last } : extra;
-      const ok = await sendToSession(s, head + mdToTelegramHtml(parts[i]), { ...opts, parse_mode: 'HTML', link_preview_options: { is_disabled: true } });
-      if (!ok) await sendToSession(s, head + parts[i], opts);
+      const ok = await sendToSession(s, head + mdToTelegramHtml(parts[i]), { ...opts, parse_mode: 'HTML', link_preview_options: { is_disabled: true } })
+        ?? await sendToSession(s, head + parts[i], opts);
+      first ??= ok?.message_id;
     }
+    return first;
   }
 
   const creating = new Map<string, Promise<number | undefined>>();
@@ -501,7 +517,7 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
   const rewriteSlot = limiter(2);
   const friendlyOn = (s: FSession) => state.friendly !== false && !state.plain?.includes(keyOf(s));
   async function postReply(s: FSession, text: string): Promise<void> {
-    if (!friendlyOn(s) || !worthRewriting(text)) return postLong(s, text, '🤖 ');
+    if (!friendlyOn(s) || !worthRewriting(text)) { await postLong(s, text, '🤖 '); return; }
     const chat = chatId();
     const thread = state.topics[keyOf(s)];
     const typing = () => { if (chat && thread) void bot.api.sendChatAction(chat, 'typing', { message_thread_id: thread }).catch(() => {}); };
@@ -511,7 +527,7 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
     try {
       r = await rewriteSlot(() => rewriteReply(text, { command: cfg.claudeCommand, model: cfg.telegram.friendlyModel ?? 'haiku' }));
     } finally { clearInterval(tick); }
-    if (!r) { log(`friendly rewrite skipped for ${keyOf(s)}; posting the original`); return postLong(s, text, '🤖 '); }
+    if (!r) { log(`friendly rewrite skipped for ${keyOf(s)}; posting the original`); await postLong(s, text, '🤖 '); return; }
     const id = crypto.randomBytes(5).toString('hex');
     originals.set(id, { key: keyOf(s), text });
     if (originals.size > 300) originals.delete(originals.keys().next().value!);
@@ -653,6 +669,7 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
         clearTimeout(timer);
         stopReminder();
         signal?.removeEventListener('abort', onAbort);
+        unpin(st.messageId);
         resolve(a);
         if (st.messageId) void safe('edit', () => bot.api.editMessageText(chatId()!, st.messageId!, `${text}\n\n${note}`));
       };
@@ -671,7 +688,7 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
       };
       questions.set(id, st);
       stopReminder = remindLater(s, () => st.messageId);
-      void sendToSession(s, text, { reply_markup: questionKeyboard(id, st) }).then((m) => { if (m && questions.get(id)) st.messageId = m.message_id; });
+      void sendToSession(s, text, { reply_markup: questionKeyboard(id, st) }).then((m) => { if (m && questions.get(id)) { st.messageId = m.message_id; pin(m.message_id); } });
     });
   }
 
@@ -690,6 +707,7 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
       clearTimeout(timer);
       stopReminder();
       signal?.removeEventListener('abort', onAbort);
+      unpin(p.messageId);
       resolve(d);
       if (p.messageId) void safe('edit', () => bot.api.editMessageText(chatId()!, p.messageId!, `${p.label}\n\n${note}`));
     };
@@ -698,7 +716,7 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
     pending.set(id, { key: keyOf(s), sig, close: (note) => finish(undefined, note), resolve: (d) => finish(d, d === undefined ? '🖥 Answer it in the terminal.' : d.behavior === 'allow' ? '✅ Allowed' : '❌ Denied'), label: `🔐 ${label}` });
     void sendToSession(s, `🔐 ${label}`, {
       reply_markup: new InlineKeyboard().text('✅ Allow', `perm:${id}:allow`).text('❌ Deny', `perm:${id}:deny`).text('🖥 Terminal', `perm:${id}:term`),
-    }).then((m) => { const p = pending.get(id); if (p && m) p.messageId = m.message_id; });
+    }).then((m) => { const p = pending.get(id); if (p && m) { p.messageId = m.message_id; pin(m.message_id); } });
   }); }
 
   // ---------- files from sessions (send-to-telegram, /get) ----------
@@ -765,6 +783,12 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
   const handlers = new Map<string, Handler>();
   const cmd = (name: string, h: (ctx: CommandContext<Context>) => unknown) => { handlers.set(name, h as Handler); bot.command(name, h); };
   bot.command('whoami', (ctx) => ctx.reply(`Your Telegram user id: ${ctx.from?.id}\nAdd it with: cchub telegram allow ${ctx.from?.id}`));
+
+  // Our own "pinned a message" notices only add noise to the topic: remove them (needs "Delete messages").
+  bot.on('message:pinned_message', async (ctx, next) => {
+    if (ctx.from?.id === me.id) { await ctx.deleteMessage().catch(() => {}); return; }
+    await next();
+  });
 
   // Everything below requires an allowed user.
   bot.use(async (ctx, next) => {
@@ -1224,6 +1248,28 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
     }
     return ctx.reply(`✅ ${s.id} runs in ${done.permissionMode ?? mode} mode. It is starting; type when it is idle (/status).`);
   }));
+  /** Last recap message per session, so a new one replaces it at the top of the topic. */
+  const recaps = new Map<string, number>();
+  cmd('recap', (ctx) => needSession(ctx, async (s, n) => {
+    await ctx.reply('⏳ Writing a recap of this session…');
+    let text: string;
+    try { text = await n.recap(s.id); }
+    catch (e: any) { return ctx.reply(/unknown method/.test(e.message) ? `❌ cchub on ${s.machine} is too old for /recap — /upgrade first.` : `❌ ${e.message}`); }
+    const id = await postLong(s, text, '📌 Recap\n\n');
+    if (id) { unpin(recaps.get(keyOf(s))); recaps.set(keyOf(s), id); pin(id); }
+  }));
+  cmd('pending', async (ctx) => {
+    const here = inSession(ctx);
+    const open = [...pending.values(), ...questions.values()].filter((r) => !here || r.key === keyOf(here));
+    if (!open.length) return ctx.reply(here ? '✅ Nothing waiting for you in this session.' : '✅ Nothing waiting for you.');
+    const lines = open.map((r) => {
+      const thread = state.topics[r.key];
+      const label = 'label' in r ? r.label : '❓ question';
+      const link = msgLink(thread, r.messageId);
+      return `• ${here ? '' : `${r.key}: `}${String(label).split('\n')[0].slice(0, 90)}${link ? `\n  ${link}` : ''}`;
+    });
+    return ctx.reply(`⏳ Waiting for you (${open.length}):\n${lines.join('\n')}`, { link_preview_options: { is_disabled: true } });
+  });
   cmd('model', (ctx) => needSession(ctx, async (s, n) => {
     const want = String(ctx.match ?? '').trim();
     if (!want || /^(all|more|list)$/i.test(want)) {

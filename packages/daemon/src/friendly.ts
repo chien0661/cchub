@@ -31,9 +31,14 @@ export function keepsLinks(original: string, rewritten: string): boolean {
 export interface FriendlyOptions { command: string; model: string; timeoutMs?: number }
 
 export function rewriteReply(text: string, opts: FriendlyOptions): Promise<string | undefined> {
+  return runText(FRIENDLY_PROMPT, text, opts, (r) => r.length > 20 && r.length < text.length * 1.5 + 200 && keepsLinks(text, r));
+}
+
+/** Headless Claude with no tools, no settings, no session: `system` applied to `text`; undefined on anything odd. */
+export function runText(system: string, text: string, opts: FriendlyOptions, sane: (r: string) => boolean = (r) => r.length > 0): Promise<string | undefined> {
   return new Promise((resolve) => {
     const args = ['-p', '--model', opts.model, '--tools', '', '--strict-mcp-config', '--setting-sources', '',
-      '--disable-slash-commands', '--no-session-persistence', '--system-prompt', FRIENDLY_PROMPT];
+      '--disable-slash-commands', '--no-session-persistence', '--system-prompt', system];
     let done = false;
     const finish = (r: string | undefined) => { if (!done) { done = true; clearTimeout(timer); resolve(r); } };
     let child: ReturnType<typeof spawn>;
@@ -50,8 +55,7 @@ export function rewriteReply(text: string, opts: FriendlyOptions): Promise<strin
     child.on('error', () => finish(undefined));
     child.on('close', (code) => {
       const r = Buffer.concat(out).toString('utf8').trim();
-      const sane = code === 0 && r.length > 20 && r.length < text.length * 1.5 + 200 && keepsLinks(text, r);
-      finish(sane ? r : undefined);
+      finish(code === 0 && sane(r) ? r : undefined);
     });
     child.stdin!.on('error', () => {});
     child.stdin!.end(text);
