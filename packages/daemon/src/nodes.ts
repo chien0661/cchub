@@ -75,6 +75,7 @@ export interface NodeApi {
   selfUpdate(opts?: UpdateOptions): Promise<UpdateResult>;
   /** Switch a session's permission mode (Claude restarts on the same conversation). */
   setMode(id: string, mode: string): Promise<Session>;
+  setModel(id: string, model: string): Promise<Session>;
   /** CPU, memory and disk use of that machine. */
   resources(): Promise<Resources>;
   /** Sessions (and other agent-bridge peers) of a project on that machine. */
@@ -86,7 +87,7 @@ export interface NodeApi {
 }
 
 /** Methods a hub may invoke on a node over the link. */
-export const NODE_METHODS = ['projects', 'tasks', 'setTaskStatus', 'create', 'send', 'keys', 'interrupt', 'screen', 'kill', 'resume', 'trust', 'upload', 'libraryPull', 'fetchFile', 'externals', 'adopt', 'usage', 'resources', 'setMode', 'selfUpdate', 'authStatus', 'authLogin', 'authCode', 'peers', 'board', 'mute', 'stopDuplicate', 'relayIn', 'relayFailed', 'setRemotePeers'] as const;
+export const NODE_METHODS = ['projects', 'tasks', 'setTaskStatus', 'create', 'send', 'keys', 'interrupt', 'screen', 'kill', 'resume', 'trust', 'upload', 'libraryPull', 'fetchFile', 'externals', 'adopt', 'usage', 'resources', 'setMode', 'setModel', 'selfUpdate', 'authStatus', 'authLogin', 'authCode', 'peers', 'board', 'mute', 'stopDuplicate', 'relayIn', 'relayFailed', 'setRemotePeers'] as const;
 
 function projectDir(name: string): string {
   const p = findProject(name);
@@ -140,6 +141,7 @@ export class LocalNode implements NodeApi {
   authLogin() { return authLoginStart(); }
   authCode(code: string) { return authLoginCode(code); }
   setMode(id: string, mode: string) { return this.mgr.setMode(id, mode); }
+  setModel(id: string, model: string) { return this.mgr.setModel(id, model); }
   selfUpdate(opts: UpdateOptions = {}) { return selfUpdate({ ...opts, root: undefined }); }
   async resources() { return { ...(await readResources()), sessions: this.mgr.list().filter((s) => s.status !== 'exited').length }; }
   async peers(project?: string) { return this.mgr.peers(project); }
@@ -190,6 +192,7 @@ export class RemoteNode implements NodeApi {
   authCode(code: string) { return this.call<LoginResult>('authCode', [code], 90_000); }
   resources() { return this.call<Resources>('resources', [], 30_000); }
   setMode(id: string, mode: string) { return this.call<Session>('setMode', [id, mode], 60_000); }
+  setModel(id: string, model: string) { return this.call<Session>('setModel', [id, model], 60_000); }
   selfUpdate(opts: UpdateOptions = {}) { return this.call<UpdateResult>('selfUpdate', [opts], 30 * 60_000); }
   peers(project?: string) { return this.call<PeerInfo[]>('peers', [project]); }
   board(project?: string) { return this.call<BoardInfo>('board', [project]); }

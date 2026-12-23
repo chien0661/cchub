@@ -36,6 +36,8 @@ export interface Session {
   lostAt?: string;
   /** Claude's --permission-mode at launch; kept across resume / reload. */
   permissionMode?: string;
+  /** Claude's --model at launch (alias like opus/sonnet or a full id); kept across resume / reload. */
+  model?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -586,7 +588,7 @@ export function launchSession(cfg: HubConfig, tmux: Tmux, projectName: string, o
   const now = new Date().toISOString();
   return {
     id, project: project.name, title, cwd, target: `=${tSession}:${window}`,
-    worktree, status: 'starting', claudeSessionId: opts.resume, permissionMode: permissionModeOf(opts.claudeArgs), createdAt: now, updatedAt: now,
+    worktree, status: 'starting', claudeSessionId: opts.resume, permissionMode: permissionModeOf(opts.claudeArgs), model: modelOf(opts.claudeArgs), createdAt: now, updatedAt: now,
   };
 }
 
@@ -600,6 +602,24 @@ export function normalizeMode(input: string | undefined): string | undefined {
   if (!t) return undefined;
   const lower = t.toLowerCase();
   return PERMISSION_MODES.find((m) => m.toLowerCase() === lower) ?? MODE_ALIASES[lower];
+}
+
+/** The model a claude command line asks for (undefined = Claude's default / settings). */
+export function modelOf(args: string[] | undefined): string | undefined {
+  if (!args) return undefined;
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--model') return args[i + 1];
+    if (args[i].startsWith('--model=')) return args[i].slice('--model='.length);
+  }
+  return undefined;
+}
+
+/** Model aliases offered on Telegram; any full model id is accepted too. */
+export const MODEL_ALIASES = ['fable', 'opus', 'sonnet', 'haiku'] as const;
+/** A model name safe to pass to claude --model, or undefined ("default" clears it). */
+export function normalizeModel(input: string | undefined): string | undefined {
+  const t = String(input ?? '').trim();
+  return /^[A-Za-z0-9][A-Za-z0-9._\-\[\]]{0,63}$/.test(t) ? t : undefined;
 }
 
 /** The permission mode a claude command line asks for (undefined = Claude's default / settings). */

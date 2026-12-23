@@ -986,3 +986,40 @@ describe('screen and process parsing', () => {
   });
 });
 
+
+describe('model per session', () => {
+  it('parses and validates --model', async () => {
+    const { modelOf, normalizeModel } = await import('@cchub/core');
+    expect(modelOf(['--permission-mode', 'plan', '--model', 'opus'])).toBe('opus');
+    expect(modelOf(['--model=claude-sonnet-5-6'])).toBe('claude-sonnet-5-6');
+    expect(modelOf([])).toBeUndefined();
+    expect(normalizeModel('opus')).toBe('opus');
+    expect(normalizeModel('claude-opus-5-6[1m]')).toBe('claude-opus-5-6[1m]');
+    expect(normalizeModel('opus; rm -rf /')).toBeUndefined();
+    expect(normalizeModel('--settings')).toBeUndefined();
+  });
+
+  it('resume keeps the model, switches it, and "default" drops it', async () => {
+    const { launchSession, upsertProject } = await import('@cchub/core');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cchub-model-'));
+    upsertProject({ name: 'mdl', path: dir, plugins: [], addedAt: '' });
+    const calls: string[][] = [];
+    const tmux = { newWindow: (_s: string, _w: string, _c: string, _e: any, command: string[]) => { calls.push(command); } } as any;
+    const s = launchSession({ ...loadConfig(), claudeCommand: 'claude' }, tmux, 'mdl', { claudeArgs: ['--model', 'haiku'] });
+    expect(s.model).toBe('haiku');
+    const m = manager([{ ...s, status: 'exited', claudeSessionId: 'conv1' }]);
+    (m.tmux as any).newWindow = tmux.newWindow;
+    (m.tmux as any).killWindow = () => {};
+    const model = (cmd: string[]) => (cmd.includes('--model') ? cmd[cmd.indexOf('--model') + 1] : undefined);
+    expect(m.resume(s.id).model).toBe('haiku');
+    expect(model(calls.at(-1)!)).toBe('haiku');
+    m.get(s.id).status = 'exited';
+    expect(m.resume(s.id, undefined, 'opus').model).toBe('opus');
+    expect(model(calls.at(-1)!)).toBe('opus');
+    m.get(s.id).status = 'exited';
+    expect(m.resume(s.id, 'plan').model).toBe('opus'); // mode switch keeps the model
+    m.get(s.id).status = 'exited';
+    expect(m.resume(s.id, undefined, 'default').model).toBeUndefined();
+    expect(model(calls.at(-1)!)).toBeUndefined();
+  });
+});

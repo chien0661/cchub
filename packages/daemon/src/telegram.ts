@@ -14,7 +14,7 @@ import http from 'node:http';
 import https from 'node:https';
 import path from 'node:path';
 import { Bot, InlineKeyboard, InputFile, type CommandContext, type Context } from 'grammy';
-import { ipv4Agent, normalizeMode, PERMISSION_MODES, questionTimeout, loadConfig, paths, readJson, saveConfig, writeJson, type HubConfig, type Session } from '@cchub/core';
+import { ipv4Agent, normalizeMode, normalizeModel, MODEL_ALIASES, PERMISSION_MODES, questionTimeout, loadConfig, paths, readJson, saveConfig, writeJson, type HubConfig, type Session } from '@cchub/core';
 import { describeTool, dialogOnScreen, dialogText, needsUser, TRUST_MSG, type PermissionDecision } from './manager.js';
 import { keyOf, splitKey, type Fleet, type FSession, type NodeApi, type ProjectInfo } from './nodes.js';
 import { chunkMarkdown, mdToTelegramHtml } from './tgformat.js';
@@ -108,7 +108,7 @@ export { dialogOnScreen } from './manager.js';
 export const BOT_COMMANDS = [
   { command: 'menu', description: '📋 All commands as buttons' },
   { command: 'sessions', description: 'List sessions and their state' },
-  { command: 'new', description: 'Start Claude: /new [machine:]<project> [wt] [mode=plan]' },
+  { command: 'new', description: 'Start Claude: /new [machine:]<project> [wt] [mode=plan] [model=opus]' },
   { command: 'usage', description: 'Claude plan usage (5h / week)' },
   { command: 'ui', description: '🌐 Web UI login link (machines, tokens, sessions)' },
   { command: 'login', description: 'Claude sign-in: status, or /login [machine] to sign in again' },
@@ -130,6 +130,7 @@ export const BOT_COMMANDS = [
   { command: 'trust', description: 'Answer Yes to "trust this folder"' },
   { command: 'resume', description: 'Restart an exited session' },
   { command: 'mode', description: 'Permission mode: /mode bypass|acceptEdits|auto|plan|default' },
+  { command: 'model', description: 'Model of this session: /model opus|sonnet|haiku|fable|default' },
   { command: 'reload', description: 'Restart Claude on the same conversation (reload skills/plugins/MCP)' },
   { command: 'kill', description: 'End this session' },
   { command: 'projects', description: 'Registered projects' },
@@ -155,7 +156,7 @@ In the General topic:
   /libsync — pull the shared library on every machine
   /projects — registered projects (all machines)
   /sessions — sessions and their state
-  /new [machine:]<project> [wt] [mode=default|auto|plan|acceptEdits] — start Claude (wt = git worktree)
+  /new [machine:]<project> [wt] [mode=default|auto|plan|acceptEdits] [model=opus|sonnet|haiku|fable] — start Claude (wt = git worktree)
 In a session topic:
   just type — sent to Claude
   /screen [lines] — current terminal screen
@@ -171,6 +172,7 @@ In General:
   /adopt — Claude sessions running in normal terminals; take one over so it runs here (and in tmux)
   /resume — restart an exited session   /kill — end it
   /mode [bypass|acceptEdits|auto|plan|default] — switch permission mode (restarts on the same conversation)
+  /model [opus|sonnet|haiku|fable|default] — switch this session's model (restarts on the same conversation)
   /tasks [project] [all|done|todo|<status>|bug|high] [by type|priority] — tasks grouped by status; tap an id to change status or start a session on it
   /projmode [mode|off] — default mode for new sessions of this project (also: /projmode machine:project mode)
   /reload — Claude quits and resumes the same conversation, loading skills/plugins/MCP again (when idle)
@@ -846,6 +848,9 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
     const rawMode = args.find((a) => a.startsWith('mode='))?.slice(5);
     const mode = rawMode ? normalizeMode(rawMode) : undefined;
     if (rawMode && !mode) return ctx.reply(`Unknown mode "${rawMode}". Use: ${PERMISSION_MODES.join(', ')} (bypass = bypassPermissions)`);
+    const rawModel = args.find((a) => a.startsWith('model='))?.slice(6);
+    const model = rawModel ? normalizeModel(rawModel) : undefined;
+    if (rawModel && !model) return ctx.reply(`Bad model "${rawModel}". Use ${MODEL_ALIASES.join(', ')} or a full model id.`);
     const [machine, project] = target.includes(':') ? target.split(':', 2) : [undefined, target];
     try {
       let node: NodeApi;
@@ -859,9 +864,10 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
         if (hits.length > 1) return ctx.reply(`"${project}" exists on ${hits.map((n) => n.machine).join(', ')}. Use /new <machine>:${project}`);
         node = hits[0];
       }
-      const claudeArgs = modeArgs(node.machine, project, mode);
+      const claudeArgs = [...modeArgs(node.machine, project, mode), ...(model ? ['--model', model] : [])];
       const s = await node.create(project, { worktree: args.includes('wt'), claudeArgs });
-      await ctx.reply(`⏳ Started ${s.id} for ${project}${multi() ? ` on ${node.machine}` : ''}${claudeArgs.length ? ` in ${claudeArgs[1]} mode` : ''}. Look for its topic.${s.warning ? `\n${s.warning}` : ''}`);
+      const modeName = claudeArgs[0] === '--permission-mode' ? claudeArgs[1] : undefined;
+      await ctx.reply(`⏳ Started ${s.id} for ${project}${multi() ? ` on ${node.machine}` : ''}${modeName ? ` in ${modeName} mode` : ''}${model ? ` on ${model}` : ''}. Look for its topic.${s.warning ? `\n${s.warning}` : ''}`);
     } catch (e: any) {
       await ctx.reply(`❌ ${e.message}`);
     }
@@ -1191,6 +1197,28 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
     }
     return ctx.reply(`✅ ${s.id} runs in ${done.permissionMode ?? mode} mode. It is starting; type when it is idle (/status).`);
   }));
+  cmd('model', (ctx) => needSession(ctx, async (s, n) => {
+    const want = String(ctx.match ?? '').trim();
+    if (!want) {
+      const kb = new InlineKeyboard();
+      for (const m of MODEL_ALIASES) kb.text(`${s.model === m ? '● ' : ''}${m}`, `mdl:${m}`);
+      kb.row().text(`${s.model ? '' : '● '}default (settings)`, 'mdl:default');
+      return ctx.reply(`🧠 ${s.id} model: ${s.model ?? 'default (from settings)'}\nSwitch (Claude restarts on the same conversation, when idle; only this session changes):`, { reply_markup: kb });
+    }
+    const model = /^(default|off|reset)$/i.test(want) ? 'default' : normalizeModel(want);
+    if (!model) return ctx.reply(`Bad model "${want}". Use ${MODEL_ALIASES.join(', ')}, default, or a full model id.`);
+    if ((s.model ?? 'default') === model) return ctx.reply(`🧠 ${s.id} already runs on ${model}.`);
+    const why = s.status === 'exited' ? undefined : reloadBlocker(s);
+    if (why) return ctx.reply(`⏳ ${why}.`);
+    await ctx.reply(`🔄 ${s.id} → ${model}. Restarting on the same conversation…`);
+    let done: Session;
+    try { done = await n.setModel(s.id, model); }
+    catch (e: any) {
+      if (!/unknown method/.test(e.message)) throw e;
+      return ctx.reply(`❌ cchub on ${s.machine} is too old for /model — /upgrade first.`);
+    }
+    return ctx.reply(`✅ ${s.id} runs on ${done.model ?? 'the default model'}. It is starting; type when it is idle (/status).`);
+  }));
   cmd('projmode', async (ctx) => {
     const args = String(ctx.match ?? '').trim().split(/\s+/).filter(Boolean);
     const here = inSession(ctx);
@@ -1357,6 +1385,12 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
         const [key, mode] = [rest.slice(0, rest.lastIndexOf('|')), rest.slice(rest.lastIndexOf('|') + 1)];
         (ctx as any).match = `${key} ${mode}`;
         await handlers.get('projmode')!(ctx as any);
+        return;
+      }
+      if (kind === 'mdl') { // a /model button
+        await ctx.answerCallbackQuery();
+        (ctx as any).match = rest;
+        await handlers.get('model')!(ctx as any);
         return;
       }
       if (kind === 'md') { // a /mode button: same as typing /mode <mode> in this topic

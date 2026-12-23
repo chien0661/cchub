@@ -4,8 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   Tmux, bridgeName, releaseClaims, sessionRoot, launchSession, loadSessions, saveSessions, removeWorktree, findProject, externalSessions, duplicateProcesses, gitCheckout, stopProcess, projectForDir, isDir, conversationCwd, ttyOf, appendMailbox, recentMailboxIds, normalizeMode, PERMISSION_MODES, readAttachments, writeAttachments, writeRemotePeers, type BridgeMessage, type RemotePeer,
-  type HubConfig, type Session, type NewSessionOptions, type ExternalSession,
-} from '@cchub/core';
+  type HubConfig, type Session, type NewSessionOptions, type ExternalSession, MODEL_ALIASES, normalizeModel } from '@cchub/core';
 import { reloadSession } from './reload.js';
 import { BridgeWatcher, type BoardInfo, type BridgeOptions, type ClaimEvent, type PeerInfo, type PeerMessage, type RelayEvent } from './bridge.js';
 import { prepareFiles, type DeliveryResult, type OutMessage } from './outbox.js';
@@ -456,14 +455,17 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
 
   /** Start a new window continuing the same Claude conversation (same id, same cwd). */
   /** Restart an exited session on its conversation, keeping its permission mode (or switching to `mode`). */
-  resume(id: string, mode?: string): Session {
+  resume(id: string, mode?: string, model?: string): Session {
     const old = this.get(id);
     if (!old.claudeSessionId) throw new HttpError(409, `session ${old.id} has no Claude session id yet`);
     if (old.status !== 'exited') throw new HttpError(409, `session ${old.id} is still running`);
     const permissionMode = mode ?? old.permissionMode;
+    // model "default" drops --model: Claude uses the settings default again
+    const useModel = model === 'default' ? undefined : (model ?? old.model);
     this.tmux.killWindow(old.target);
-    const s = launchSession(this.cfg, this.tmux, old.project, { resume: old.claudeSessionId, title: old.title, id: old.id, cwd: old.cwd, claudeArgs: permissionMode ? ['--permission-mode', permissionMode] : [] });
-    const merged: Session = { ...old, permissionMode, target: s.target, status: 'starting', waitingFor: undefined, lostAt: undefined, updatedAt: s.updatedAt };
+    const claudeArgs = [...(permissionMode ? ['--permission-mode', permissionMode] : []), ...(useModel ? ['--model', useModel] : [])];
+    const s = launchSession(this.cfg, this.tmux, old.project, { resume: old.claudeSessionId, title: old.title, id: old.id, cwd: old.cwd, claudeArgs });
+    const merged: Session = { ...old, permissionMode, model: useModel, target: s.target, status: 'starting', waitingFor: undefined, lostAt: undefined, updatedAt: s.updatedAt };
     this.sessions.set(old.id, merged);
     this.persist();
     this.emit('session', merged);
@@ -475,6 +477,15 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
     const mode = normalizeMode(input);
     if (!mode) throw new HttpError(400, `unknown mode "${input}" (${PERMISSION_MODES.join(', ')}; bypass = bypassPermissions)`);
     try { await reloadSession({ get: (x) => this.list().find((s) => s.id === x), send: (x, t) => this.send(x, t).then(() => {}), resume: async (x) => this.resume(x, mode) }, this.get(id).id); }
+    catch (e: any) { throw e instanceof HttpError ? e : new HttpError(409, e.message); }
+    return this.get(id);
+  }
+
+  /** Switch the model: Claude restarts on the same conversation with --model (when idle). "default" = settings default. */
+  async setModel(id: string, input: string): Promise<Session> {
+    const model = input === 'default' ? 'default' : normalizeModel(input);
+    if (!model) throw new HttpError(400, `bad model name "${input}" (e.g. ${MODEL_ALIASES.join(', ')}, or a full model id)`);
+    try { await reloadSession({ get: (x) => this.list().find((s) => s.id === x), send: (x, t) => this.send(x, t).then(() => {}), resume: async (x) => this.resume(x, undefined, model) }, this.get(id).id); }
     catch (e: any) { throw e instanceof HttpError ? e : new HttpError(409, e.message); }
     return this.get(id);
   }
