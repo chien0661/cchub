@@ -10,6 +10,7 @@
  */
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import https from 'node:https';
 import path from 'node:path';
 import { Bot, InlineKeyboard, InputFile, type CommandContext, type Context } from 'grammy';
@@ -199,12 +200,42 @@ export function boardText(b: BoardInfo, self?: string, max = 50): string {
   return `${peersText(b.peers, self)}\n\nClaims\n${lines.join('\n')}`;
 }
 
+/** Bots on api.telegram.org cannot download larger files. */
+export const CLOUD_MAX_DOWNLOAD = 20 * 1024 * 1024;
+/** A local Bot API server downloads up to 2 GB; files to another machine also cross the hub link. */
+export const LOCAL_MAX_DOWNLOAD = 2000 * 1024 * 1024;
+export const REMOTE_MAX_UPLOAD = 180 * 1024 * 1024; // base64 inside the 256 MB link frame
+
+/** Why a file of `size` bytes cannot reach the session, or undefined when it can. */
+export function fileTooBig(size: number | undefined, local: boolean, remote: boolean): string | undefined {
+  if (!size) return undefined;
+  const mb = (n: number) => `${Math.round(n / 1024 / 1024)} MB`;
+  if (!local && size > CLOUD_MAX_DOWNLOAD) {
+    return `File is ${mb(size)}: Telegram lets bots download at most 20 MB. Options:\n`
+      + '• send a download link (Google Drive, OneDrive…) and ask Claude to fetch it\n'
+      + '• split it (7-Zip "split to volumes" 19M) and send the parts\n'
+      + '• or set up a local Telegram Bot API server on the hub for files up to 2 GB (README: "File lớn hơn 20 MB").';
+  }
+  if (size > LOCAL_MAX_DOWNLOAD) return `File is ${mb(size)}: over the 2 GB limit for bots.`;
+  if (remote && size > REMOTE_MAX_UPLOAD) return `File is ${mb(size)}: too big to pass to another machine through the hub (max ${mb(REMOTE_MAX_UPLOAD)}). Send a download link instead.`;
+  return undefined;
+}
+
 /** Download a Telegram file (over IPv4) into memory; the session's machine stores it. */
 async function downloadFile(bot: Bot, token: string, fileId: string, name?: string): Promise<{ name: string; data: Buffer }> {
+  const tg = loadConfig().telegram;
   const f = await bot.api.getFile(fileId);
   if (!f.file_path) throw new Error('Telegram did not return a file path (files over 20 MB cannot be downloaded by bots)');
+  if (path.isAbsolute(f.file_path)) {
+    // local Bot API server (--local): the file is already on this machine
+    const p = tg.apiFiles && f.file_path.startsWith(tg.apiFiles.from) ? tg.apiFiles.to + f.file_path.slice(tg.apiFiles.from.length) : f.file_path;
+    return { name: name ?? path.basename(p), data: await fs.promises.readFile(p) };
+  }
+  const root = (tg.apiRoot ?? 'https://api.telegram.org').replace(/\/$/, '');
+  const url = `${root}/file/bot${token}/${f.file_path}`;
+  const get = url.startsWith('https:') ? https.get : http.get;
   const data = await new Promise<Buffer>((resolve, reject) => {
-    https.get(`https://api.telegram.org/file/bot${token}/${f.file_path}`, { agent: ipv4Agent }, (res) => {
+    get(url, url.startsWith('https:') ? { agent: ipv4Agent } : {}, (res) => {
       if (res.statusCode !== 200) { res.resume(); return reject(new Error(`download failed: HTTP ${res.statusCode}`)); }
       const parts: Buffer[] = [];
       res.on('data', (c: Buffer) => parts.push(c));
@@ -259,7 +290,8 @@ export function progressFromScreen(screen: string): { note?: string; elapsed?: s
 
 export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Promise<Bot> {
   // node-fetch (used by grammY on Node) accepts an agent: force IPv4, see core/net.ts
-  const bot = new Bot(cfg.telegram.token!, { client: { baseFetchConfig: { agent: ipv4Agent, compress: true } as any } });
+  const apiRoot = cfg.telegram.apiRoot?.replace(/\/$/, '');
+  const bot = new Bot(cfg.telegram.token!, { client: { ...(apiRoot ? { apiRoot } : {}), baseFetchConfig: { ...(apiRoot?.startsWith('http:') ? {} : { agent: ipv4Agent }), compress: true } as any } });
   const me = await bot.api.getMe();
   const state = loadState(fleet.localMachine);
   saveState(state);
@@ -1419,7 +1451,7 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
   async function replyText(m: any, text: string, s: FSession, node: NodeApi): Promise<string> {
     const rc = replyContext(m);
     let saved: string | undefined;
-    if (rc?.media && (rc.media.size ?? 0) <= 20 * 1024 * 1024) {
+    if (rc?.media && !fileTooBig(rc.media.size, !!loadConfig().telegram.apiRoot, s.machine !== fleet.localMachine)) {
       try {
         const f = await downloadFile(bot, cfg.telegram.token!, rc.media.fileId, rc.media.name);
         saved = await node.upload(s.id, f.name, f.data);
@@ -1437,6 +1469,8 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
     try {
       const m = ctx.message;
       const file = m.photo ? m.photo[m.photo.length - 1] : m.document!;
+      const tooBig = fileTooBig(file.file_size, !!loadConfig().telegram.apiRoot, s.machine !== fleet.localMachine);
+      if (tooBig) { await ctx.reply(`⚠️ ${tooBig}`); return; }
       const f = await downloadFile(bot, cfg.telegram.token!, file.file_id, m.document?.file_name ?? (m.photo ? 'photo.jpg' : undefined));
       const saved = await node.upload(s.id, f.name, f.data);
       const kind = m.photo ? 'an image' : 'a file';

@@ -512,12 +512,48 @@ tg.command('usage-alerts <list>').description('Percentages that trigger a usage 
   console.log(vals.length ? `usage alerts at ${vals.join('%, ')}%` : 'usage alerts off');
 }));
 
+tg.command('local-api <url>')
+  .description('Use a local Telegram Bot API server (files up to 2 GB), e.g. http://127.0.0.1:8081; "off" for api.telegram.org')
+  .option('--files <from=to>', 'where its files are on this machine when it runs in Docker, e.g. /var/lib/telegram-bot-api=/srv/tg-bot-api')
+  .action(act(async (url: string, o: { files?: string }) => {
+    const cfg = hub.loadConfig();
+    const token = cfg.telegram.token;
+    if (!token) throw new Error('no bot token yet (cchub telegram setup <token>)');
+    if (url === 'off') {
+      // log out from the local server so api.telegram.org accepts the bot again
+      if (cfg.telegram.apiRoot) await fetch(`${cfg.telegram.apiRoot.replace(/\/$/, '')}/bot${token}/logOut`, { method: 'POST' }).catch(() => {});
+      delete cfg.telegram.apiRoot; delete cfg.telegram.apiFiles;
+      hub.saveConfig(cfg);
+      console.log(c.ok('using api.telegram.org again (it may refuse the bot for up to 10 minutes after the switch)'));
+      return restartIfRunning();
+    }
+    const root = url.replace(/\/$/, '');
+    let me: any;
+    try { me = await (await fetch(`${root}/bot${token}/getMe`)).json(); } catch (e: any) { throw new Error(`cannot reach ${root}: ${e.message}`); }
+    if (!me?.ok) throw new Error(`local server refused the bot: ${me?.description ?? 'unknown error'}`);
+    if (!cfg.telegram.apiRoot) {
+      // a bot must log out of api.telegram.org before a local server may serve it
+      const r: any = await hub.getJsonIpv4(`https://api.telegram.org/bot${token}/logOut`).catch((e: any) => ({ ok: false, description: e.message }));
+      if (!r.ok && !/logged out|Unauthorized/i.test(String(r.description))) console.log(c.warn(`logOut from api.telegram.org: ${r.description}`));
+    }
+    cfg.telegram.apiRoot = root;
+    if (o.files) {
+      const [from, to] = o.files.split('=');
+      if (!from || !to) throw new Error('--files must look like /path/in/container=/path/on/host');
+      cfg.telegram.apiFiles = { from, to };
+    }
+    hub.saveConfig(cfg);
+    console.log(c.ok(`bot @${me.result.username} now uses ${root}: files up to 2 GB`));
+    await restartIfRunning();
+  }));
+
 tg.command('status').action(act(() => {
   const t = hub.loadConfig().telegram;
   console.log(`token:   ${t.token ? 'set' : c.warn('not set (cchub telegram setup <token>)')}`);
   console.log(`group:   ${t.chatId ?? c.warn('not bound (/bind in a forum group)')}`);
   console.log(`allowed: ${t.allowedUsers.join(', ') || c.warn('nobody (cchub telegram allow <id>)')}`);
   console.log(`permission timeout: ${t.permissionTimeout}s`);
+  console.log(`bot api: ${t.apiRoot ?? 'api.telegram.org (files ≤ 20 MB; cchub telegram local-api for more)'}`);
 }));
 
 // ---------------- multi-machine: hub / node ----------------

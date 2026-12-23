@@ -182,6 +182,29 @@ cchub hub add-machine win            # in ra lệnh join kèm token, chỉ hiệ
 cchub hub machines                   # xem máy nào đang online
 ```
 
+### File lớn hơn 20 MB
+
+Bot trên `api.telegram.org` chỉ tải được file tối đa 20 MB. File lớn hơn thì cchub báo và gợi ý cách khác (gửi link, chia nhỏ). Muốn gửi file tới 2 GB qua Telegram, chạy server Telegram Bot API riêng trên **hub**:
+
+1. Lấy `api_id` và `api_hash` ở https://my.telegram.org → API development tools.
+2. Chạy server (Docker), dữ liệu đặt ở cùng đường dẫn trên máy và trong container:
+   ```bash
+   sudo mkdir -p /var/lib/telegram-bot-api
+   docker run -d --name tg-bot-api --restart unless-stopped \
+     -p 127.0.0.1:8081:8081 \
+     -e TELEGRAM_API_ID=<api_id> -e TELEGRAM_API_HASH=<api_hash> -e TELEGRAM_LOCAL=1 \
+     -v /var/lib/telegram-bot-api:/var/lib/telegram-bot-api \
+     aiogram/telegram-bot-api
+   ```
+3. Chuyển bot sang server đó (tự log out bot khỏi `api.telegram.org`, rồi khởi động lại daemon):
+   ```bash
+   cchub telegram local-api http://127.0.0.1:8081
+   ```
+   Nếu daemon không đọc được file trong `/var/lib/telegram-bot-api` thì cấp quyền đọc cho user chạy cchub. Mount ở chỗ khác thì thêm `--files /var/lib/telegram-bot-api=/đường/dẫn/trên/máy`.
+4. Quay lại như cũ: `cchub telegram local-api off` (Telegram có thể từ chối bot tối đa 10 phút sau khi đổi).
+
+File gửi tới session ở **máy khác** đi qua kết nối hub, nên tối đa khoảng 180 MB.
+
 ### Trang web quản lý (hub)
 
 Hub mở một trang web trên IP Tailscale của nó, cổng `47823` (đổi bằng `"uiPort"` trong `~/.cchub/config.json`, `0` để tắt).

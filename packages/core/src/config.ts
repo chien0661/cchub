@@ -21,6 +21,13 @@ export interface TelegramConfig {
   autoUpdate?: number;
   /** Model that rewrites long replies for the phone (/friendly). Default "haiku". */
   friendlyModel?: string;
+  /**
+   * A local Telegram Bot API server (telegram-bot-api --local), e.g. "http://127.0.0.1:8081".
+   * Bots on api.telegram.org cannot download files over 20 MB; a local server can (up to 2 GB).
+   */
+  apiRoot?: string;
+  /** Where the local server's files are on this machine, when it runs in Docker: { from: "/var/lib/telegram-bot-api", to: "/srv/tg-bot-api" }. */
+  apiFiles?: { from: string; to: string };
 }
 
 /** This machine accepts node connections (it runs the Telegram bot for all machines). */
