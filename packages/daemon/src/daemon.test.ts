@@ -284,11 +284,36 @@ describe('hub <-> node link', () => {
       const out = await remoteMgr.hook('PermissionRequest', 'ee5', { tool_name: 'Bash', tool_input: { command: 'ls' } });
       expect(out).toEqual({ hookSpecificOutput: { hookEventName: 'PermissionRequest', decision: { behavior: 'allow' } } });
 
+      // Claude stops waiting on the node (hook call gone): the hub's request is aborted too
+      let aborted = 0;
+      fleet.permissionHandler = (_s, _t, _i, signal) => new Promise((resolve) => {
+        signal?.addEventListener('abort', () => { aborted++; resolve(undefined); }, { once: true });
+      });
+      const ac = new AbortController();
+      const gone = remoteMgr.hook('PermissionRequest', 'ee5', { tool_name: 'Bash', tool_input: { command: 'rm x' } }, ac.signal);
+      await new Promise((r) => setTimeout(r, 100));
+      ac.abort();
+      await until(() => aborted === 1);
+      await gone;
+      // a request still open when the link drops is aborted on the hub as well
+      void remoteMgr.hook('PermissionRequest', 'ee5', { tool_name: 'Bash', tool_input: { command: 'rm y' } });
+      await new Promise((r) => setTimeout(r, 100));
+      (fleet.node('win') as any).peer?.ws?.terminate?.();
+      link.close();
+      await until(() => aborted === 2);
+      const link2 = startLink({ url, token, machine: 'win', permissionTimeout: 5 }, remoteMgr, () => {});
+      await until(() => fleet.node('win').online);
+      link2.close();
+      await until(() => !fleet.node('win').online);
+      fleet.permissionHandler = async (s, tool) => (s.machine === 'win' && tool === 'Bash' ? { behavior: 'allow' } : undefined);
+      const link3 = startLink({ url, token, machine: 'win', permissionTimeout: 5 }, remoteMgr, () => {});
+      await until(() => fleet.node('win').online);
+
       // hub -> node calls (projects comes from the node's own registry)
       expect(await fleet.node('win').projects()).toEqual([]);
       await expect(fleet.node('win').send('zzz', 'hi')).rejects.toThrow(/no session/);
 
-      link.close();
+      link3.close();
       await until(() => !fleet.node('win').online);
       await expect(fleet.node('win').send('ee5', 'hi')).rejects.toThrow(/offline/);
       // node without hub: permission falls back to the terminal

@@ -31,7 +31,8 @@ export type PermissionDecision = { behavior: 'allow'; updatedInput?: Record<stri
  * Remote approver (Telegram). Returns undefined to let Claude show its normal terminal prompt.
  * Must settle within the configured timeout.
  */
-export type PermissionHandler = (s: Session, toolName: string, toolInput: any) => Promise<PermissionDecision | undefined>;
+/** `signal` aborts when Claude stops waiting (its hook call went away): close the request wherever it is shown. */
+export type PermissionHandler = (s: Session, toolName: string, toolInput: any, signal?: AbortSignal) => Promise<PermissionDecision | undefined>;
 
 /** Sends files/text from a session to the user (Telegram topic). */
 export type DeliverHandler = (s: Session, msg: OutMessage) => Promise<DeliveryResult>;
@@ -592,7 +593,7 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
   }
 
   /** Handle a Claude hook POST. Returns the JSON body to answer the hook with. */
-  async hook(event: string, sessionId: string | undefined, body: any): Promise<unknown> {
+  async hook(event: string, sessionId: string | undefined, body: any, signal?: AbortSignal): Promise<unknown> {
     const s = sessionId ? this.sessions.get(sessionId) : undefined;
     if (process.env.CCHUB_DEBUG) console.log(new Date().toISOString(), 'hook', event, sessionId ?? '-', body.notification_type ?? body.source ?? '');
     if (!s) return {}; // not a cchub session: ignore
@@ -638,7 +639,7 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
         if (!this.permissionHandler) return {};
         let decision: PermissionDecision | undefined;
         try {
-          decision = await this.permissionHandler(s, body.tool_name, body.tool_input);
+          decision = await this.permissionHandler(s, body.tool_name, body.tool_input, signal);
         } catch {
           decision = undefined;
         }

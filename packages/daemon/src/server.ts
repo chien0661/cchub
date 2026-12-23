@@ -90,7 +90,11 @@ export function createServer(cfg: HubConfig, mgr: SessionManager, extra: Route[]
     route('DELETE', '/api/sessions/:id', (_r, _b, p, u) => mgr.kill(p.id, { removeWorktree: u.searchParams.get('worktree') === 'remove' })),
     route('POST', '/hook/:event', (req, b, p) => {
       const sid = String(req.headers['x-cchub-session'] ?? '').trim() || undefined;
-      return mgr.hook(p.event, sid, b);
+      // Claude gave up on the hook (answered in the terminal, cancelled, exited): stop asking elsewhere
+      const ac = new AbortController();
+      const onClose = () => ac.abort();
+      req.socket.once('close', onClose);
+      return Promise.resolve(mgr.hook(p.event, sid, b, ac.signal)).finally(() => req.socket.off('close', onClose));
     }),
     ...extra,
   ];
