@@ -3,6 +3,7 @@
  * requests with the local SessionManager and forward session events / permission requests.
  * Without the hub everything keeps working locally (CLI, tmux; permissions fall back to the terminal).
  */
+import crypto from 'node:crypto';
 import WebSocket from 'ws';
 import { questionTimeout, type Session } from '@cchub/core';
 import type { PermissionDecision, SessionManager } from './manager.js';
@@ -88,9 +89,12 @@ export function startLink(opts: LinkOptions, mgr: SessionManager, log: Log): Lin
     if (peer && !peer.closed) peer.notify('relay', e);
     else mgr.relayFailed(e.project, e.msg, 'the link to the hub is down');
   });
-  mgr.permissionHandler = (s: Session, tool: string, input: any) => {
+  mgr.permissionHandler = (s: Session, tool: string, input: any, signal?: AbortSignal) => {
     if (!peer) return Promise.resolve(undefined);
-    return peer.call<PermissionDecision | null>('permission', [s.id, tool, input], (questionTimeout({ telegram: { permissionTimeout: opts.permissionTimeout, questionTimeout: opts.questionTimeout } }) + 5) * 1000)
+    const p = peer;
+    const reqId = crypto.randomBytes(6).toString('hex');
+    signal?.addEventListener('abort', () => p.notify('permission-cancel', reqId), { once: true });
+    return p.call<PermissionDecision | null>('permission', [s.id, tool, input, reqId], (questionTimeout({ telegram: { permissionTimeout: opts.permissionTimeout, questionTimeout: opts.questionTimeout } }) + 5) * 1000)
       .then((d) => d ?? undefined)
       .catch(() => undefined);
   };

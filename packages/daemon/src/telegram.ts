@@ -60,7 +60,12 @@ const saveState = (s: TgState) => writeJson(stateFile(), s);
 
 /** One question of an AskUserQuestion tool call. */
 export interface Question { question: string; header?: string; multiSelect?: boolean; options?: { label: string; description?: string }[] }
-interface QuestionState { key: string; options: string[]; multi: boolean; selected: Set<number>; messageId?: number; answer: (a: string | undefined) => void }
+interface QuestionState { key: string; sig: string; options: string[]; multi: boolean; selected: Set<number>; messageId?: number; answer: (a: string | undefined) => void; close: (note: string) => void }
+
+/** Identifies a request so a retry of the same one (same tool, same input) can replace the old message. */
+export function requestSig(tool: string, input: unknown): string {
+  return crypto.createHash('sha1').update(tool + '\0' + JSON.stringify(input ?? null)).digest('hex');
+}
 
 export function questionText(q: Question, prefix = ''): string {
   const opts = (q.options ?? []).map((o, j) => `${j + 1}. ${o.label}${o.description ? ` — ${o.description}` : ''}`).join('\n');
@@ -258,10 +263,16 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
   const me = await bot.api.getMe();
   const state = loadState(fleet.localMachine);
   saveState(state);
-  const pending = new Map<string, { key: string; resolve: (d: PermissionDecision | undefined) => void; messageId?: number; label: string }>();
+  const pending = new Map<string, { key: string; sig: string; resolve: (d: PermissionDecision | undefined) => void; close: (note: string) => void; messageId?: number; label: string }>();
   /** Open AskUserQuestion questions; answer(undefined) hands the question back to the terminal. */
   const questions = new Map<string, QuestionState>();
   const waitingOnTelegram = (key: string) => [...pending.values(), ...questions.values()].some((p) => p.key === key);
+  const GONE = '↩ Closed: Claude is no longer waiting for this (answered in the terminal, cancelled, or the connection dropped and it was asked again).';
+  const AGAIN = '↪ Asked again below (the connection to the session was interrupted). Answer the new message.';
+  /** Close open requests of a session (all, or only those with signature `sig`) without answering them. */
+  function closeRequests(key: string, note: string, sig?: string): void {
+    for (const r of [...pending.values(), ...questions.values()]) if (r.key === key && (sig === undefined || r.sig === sig)) r.close(note);
+  }
 
   const allowed = (id?: number) => !!id && loadConfig().telegram.allowedUsers.includes(id);
   const chatId = () => loadConfig().telegram.chatId;
@@ -326,6 +337,8 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
     await ensureTopic(s);
     const prev = lastStatus.get(keyOf(s));
     lastStatus.set(keyOf(s), s.status);
+    // Claude finished its turn or exited: nothing it asked can still be waiting
+    if ((s.status === 'idle' || s.status === 'exited') && waitingOnTelegram(keyOf(s))) closeRequests(keyOf(s), GONE);
     if (s.status === 'exited' && s.lostAt) await reportLost(s);
     else if (prev && prev !== 'exited' && s.status === 'exited') await sendToSession(s, '⚫ Session exited. /resume to continue the conversation, /kill to close.');
     if (prev === 'exited' && s.status === 'starting') await sendToSession(s, '⏳ Resuming…');
@@ -568,26 +581,31 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
   }
 
   // ---------- remote permission approvals ----------
-  fleet.permissionHandler = (s, tool, input) => {
+  fleet.permissionHandler = (s, tool, input, signal) => {
     if (!chatId() || !state.topics[keyOf(s)]) return Promise.resolve(undefined);
-    if (tool === 'AskUserQuestion' && Array.isArray(input?.questions) && input.questions.length) return askQuestions(s, input);
-    return askPermission(s, tool, input);
+    if (signal?.aborted) return Promise.resolve(undefined);
+    // the same request again (Claude's hook retried after a daemon restart): the old message is dead
+    const sig = requestSig(tool, input);
+    closeRequests(keyOf(s), AGAIN, sig);
+    if (tool === 'AskUserQuestion' && Array.isArray(input?.questions) && input.questions.length) return askQuestions(s, input, sig, signal);
+    return askPermission(s, tool, input, sig, signal);
   };
 
   /** Ask each question in turn; all answered -> allow with { questions, answers }, else back to the terminal. */
-  async function askQuestions(s: FSession, input: any): Promise<PermissionDecision | undefined> {
+  async function askQuestions(s: FSession, input: any, sig: string, signal?: AbortSignal): Promise<PermissionDecision | undefined> {
     const qs: Question[] = input.questions;
     const deadline = Date.now() + questionTimeout(loadConfig()) * 1000; // per question set, longer than Allow/Deny: questions need thought
     const answers: Record<string, string> = {};
     for (const [i, q] of qs.entries()) {
-      const a = await askQuestion(s, q, qs.length > 1 ? `(${i + 1}/${qs.length}) ` : '', deadline);
+      if (signal?.aborted) return undefined;
+      const a = await askQuestion(s, q, qs.length > 1 ? `(${i + 1}/${qs.length}) ` : '', deadline, sig, signal);
       if (a === undefined) return undefined;
       answers[q.question] = a;
     }
     return { behavior: 'allow', updatedInput: { ...input, answers } };
   }
 
-  function askQuestion(s: FSession, q: Question, prefix: string, deadline: number): Promise<string | undefined> {
+  function askQuestion(s: FSession, q: Question, prefix: string, deadline: number, sig: string, signal?: AbortSignal): Promise<string | undefined> {
     return new Promise((resolve) => {
       const id = crypto.randomBytes(4).toString('hex');
       const text = questionText(q, prefix);
@@ -597,13 +615,18 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
         questions.delete(id);
         clearTimeout(timer);
         stopReminder();
+        signal?.removeEventListener('abort', onAbort);
         resolve(a);
         if (st.messageId) void safe('edit', () => bot.api.editMessageText(chatId()!, st.messageId!, `${text}\n\n${note}`));
       };
       const timer = setTimeout(() => finish(undefined, '⌛ No answer in time — asked in the terminal instead.'), Math.max(1000, deadline - Date.now()));
       let stopReminder = () => {};
+      const onAbort = () => finish(undefined, GONE);
+      signal?.addEventListener('abort', onAbort, { once: true });
       const st: QuestionState = {
         key: keyOf(s),
+        sig,
+        close: (note) => finish(undefined, note),
         options: (q.options ?? []).map((o) => String(o.label)),
         multi: !!q.multiSelect,
         selected: new Set(),
@@ -615,7 +638,7 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
     });
   }
 
-  function askPermission(s: FSession, tool: string, input: any) { return new Promise<PermissionDecision | undefined>((resolve) => {
+  function askPermission(s: FSession, tool: string, input: any, sig: string, signal?: AbortSignal) { return new Promise<PermissionDecision | undefined>((resolve) => {
     const id = crypto.randomBytes(4).toString('hex');
     const label = tool === 'ExitPlanMode' && typeof input?.plan === 'string'
       ? `ExitPlanMode — approve this plan?\n\n${input.plan.length > 3500 ? input.plan.slice(0, 3500) + '…' : input.plan}`
@@ -629,10 +652,13 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
       pending.delete(id);
       clearTimeout(timer);
       stopReminder();
+      signal?.removeEventListener('abort', onAbort);
       resolve(d);
       if (p.messageId) void safe('edit', () => bot.api.editMessageText(chatId()!, p.messageId!, `${p.label}\n\n${note}`));
     };
-    pending.set(id, { key: keyOf(s), resolve: (d) => finish(d, d === undefined ? '🖥 Answer it in the terminal.' : d.behavior === 'allow' ? '✅ Allowed' : '❌ Denied'), label: `🔐 ${label}` });
+    const onAbort = () => finish(undefined, GONE);
+    signal?.addEventListener('abort', onAbort, { once: true });
+    pending.set(id, { key: keyOf(s), sig, close: (note) => finish(undefined, note), resolve: (d) => finish(d, d === undefined ? '🖥 Answer it in the terminal.' : d.behavior === 'allow' ? '✅ Allowed' : '❌ Denied'), label: `🔐 ${label}` });
     void sendToSession(s, `🔐 ${label}`, {
       reply_markup: new InlineKeyboard().text('✅ Allow', `perm:${id}:allow`).text('❌ Deny', `perm:${id}:deny`).text('🖥 Terminal', `perm:${id}:term`),
     }).then((m) => { const p = pending.get(id); if (p && m) p.messageId = m.message_id; });

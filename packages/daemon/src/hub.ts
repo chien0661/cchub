@@ -59,6 +59,9 @@ export function startHub(getHub: () => HubServerConfig | undefined, fleet: Fleet
     n.address = addr;
     const tag = (s: Session): FSession => ({ ...s, machine });
 
+    /** Open permission/question requests from this node, by request id. */
+    const asks = new Map<string, AbortController>();
+    let anon = 0;
     let alive = true;
     ws.on('pong', () => { alive = true; });
     const ping = setInterval(() => {
@@ -69,10 +72,13 @@ export function startHub(getHub: () => HubServerConfig | undefined, fleet: Fleet
 
     peer.handler = async (m, a) => {
       if (m === 'permission') {
-        const [id, tool, input] = a as [string, string, any];
+        const [id, tool, input, reqId] = a as [string, string, any, string | undefined];
         const s = n.cache.get(id);
         if (!s || !fleet.permissionHandler) return null;
-        return (await fleet.permissionHandler(tag(s), tool, input)) ?? null;
+        const ac = new AbortController();
+        const key = reqId ?? `anon-${++anon}`;
+        asks.set(key, ac);
+        try { return (await fleet.permissionHandler(tag(s), tool, input, ac.signal)) ?? null; } finally { asks.delete(key); }
       }
       if (m === 'librarySync') return fleet.syncLibrary(machine);
       if (m === 'deliver') {
@@ -84,6 +90,7 @@ export function startHub(getHub: () => HubServerConfig | undefined, fleet: Fleet
       throw new Error(`unknown method ${m}`);
     };
     peer.on('event', (name, a) => {
+      if (name === 'permission-cancel') { asks.get(String(a[0]))?.abort(); return; }
       if (name === 'claim-event') { if ((a[0] as any)?.line) fleet.emit('claim-event', machine, a[0] as any); return; }
       if (name === 'duplicate') { if ((a[0] as any)?.id) fleet.emit('duplicate', machine, a[0] as any); return; }
       if (name === 'relay') { const e = a[0] as any; if (e?.project && e.msg) fleet.relay(machine, String(e.project), e.msg); return; }
@@ -96,6 +103,9 @@ export function startHub(getHub: () => HubServerConfig | undefined, fleet: Fleet
       else if (name === 'notification') fleet.emit('notification', tag(s), (a[1] ?? { message: '' }) as any);
     });
     peer.on('close', () => {
+      // the answer can no longer reach the node (it restarts or reconnects and Claude asks again)
+      for (const ac of asks.values()) ac.abort();
+      asks.clear();
       clearInterval(ping);
       if (n.peer !== peer) return;
       n.peer = undefined;
