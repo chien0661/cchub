@@ -23,6 +23,7 @@ import { formatResources, type Resources } from './resources.js';
 import { reloadBlocker, reloadSession } from './reload.js';
 import { formatUpdate, noticeFile, scheduleRestart } from './selfupdate.js';
 import { autoUpdateRound } from './autoupdate.js';
+import { formatClaudeUpdate, type ClaudeUpdateResult } from './claudeupdate.js';
 import type { AuthStatus } from './authlogin.js';
 import { formatTaskDetail, formatTaskList, formatTaskSummary, parseTaskArgs, STATUS_ICON, taskIdOfCommand } from './taskview.js';
 import { MirrorCoalescer, peerLine, type BoardInfo, type PeerInfo } from './bridge.js';
@@ -113,6 +114,7 @@ export const BOT_COMMANDS = [
   { command: 'ui', description: '🌐 Web UI login link (machines, tokens, sessions)' },
   { command: 'login', description: 'Claude sign-in: status, or /login [machine] to sign in again' },
   { command: 'upgrade', description: 'Upgrade cchub everywhere (git pull, build, restart) · /upgrade force' },
+  { command: 'claudeupdate', description: 'Update Claude Code on every machine · /claudeupdate <machine>' },
   { command: 'res', description: 'CPU, RAM and disk of every machine' },
   { command: 'tasks', description: 'Tasks of this project (or all projects), grouped by status' },
   { command: 'projmode', description: 'Default permission mode for new sessions of this project' },
@@ -152,6 +154,7 @@ In the General topic:
   /ui — one-time login link to the web UI (open it with Tailscale on)
   /upgrade — upgrade cchub on every machine (git pull, build, restart the daemon; sessions keep running)
   /upgrade force — same, but a checkout with local changes or on another branch is stashed and switched to master
+  /claudeupdate [machine] — update Claude Code itself (claude update) on every machine; also runs with the hourly auto update
     (also runs by itself every hour on machines with no busy session; telegram.autoUpdate in config.json = minutes, 0 = off)
   /libsync — pull the shared library on every machine
   /projects — registered projects (all machines)
@@ -1029,6 +1032,25 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
     } finally { updating = false; }
   });
 
+  // ---------- Claude Code itself: `claude update` on every machine (sessions pick it up on restart) ----------
+  async function claudeUpdateAll(only?: string): Promise<ClaudeUpdateResult[]> {
+    const targets = nodes().filter((n) => n.online && (!only || n.machine === only));
+    return Promise.all(targets.map(async (n): Promise<ClaudeUpdateResult> => {
+      try { return { ...(await n.claudeUpdate()), machine: n.machine }; }
+      catch (e: any) { return { machine: n.machine, error: /unknown method/.test(e.message) ? 'cchub there is too old for this: /upgrade first' : e.message }; }
+    }));
+  }
+  cmd('claudeupdate', async (ctx) => {
+    const only = String(ctx.match ?? '').trim() || undefined;
+    if (only && !nodes().some((n) => n.machine === only)) return ctx.reply(`Unknown machine "${only}". Machines: ${nodes().map((n) => n.machine).join(', ')}`);
+    const names = nodes().filter((n) => n.online && (!only || n.machine === only)).map((n) => n.machine);
+    if (!names.length) return ctx.reply('No online machine.');
+    await ctx.reply(`⏳ claude update on ${names.join(', ')}…`);
+    const results = await claudeUpdateAll(only);
+    const changed = results.some((r) => r.before && r.after && r.before !== r.after);
+    await replyLong(ctx, results.map(formatClaudeUpdate).join('\n') + (changed ? '\n\nRunning sessions keep the old version until they restart: /reload in a session topic (when it is idle).' : ''));
+  });
+
   // ---------- automatic updates: every machine, when its sessions are quiet; news goes to General ----------
   const updateErrors = new Map<string, string>();
   async function autoUpdateTick() {
@@ -1037,6 +1059,11 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
     updating = true;
     try {
       const round = await autoUpdateRound(nodes(), fleet.all(), updateErrors);
+      if (loadConfig().telegram.autoClaudeUpdate !== false) {
+        const cc = (await claudeUpdateAll()).filter((r) => !r.error && r.before && r.after && r.before !== r.after);
+        const chat = chatId();
+        if (cc.length && chat) await safe('claude update', () => bot.api.sendMessage(chat, `${cc.map(formatClaudeUpdate).join('\n')}\nSessions get it when they restart (/reload).`, { disable_notification: true }));
+      }
       if (round.deferred.length) log('auto update: busy, next round:', round.deferred.join(', '));
       const chat = chatId();
       if (round.report.length && chat) {
