@@ -14,7 +14,7 @@ import http from 'node:http';
 import https from 'node:https';
 import path from 'node:path';
 import { Bot, InlineKeyboard, InputFile, type CommandContext, type Context } from 'grammy';
-import { ipv4Agent, normalizeMode, normalizeModel, MODEL_ALIASES, PERMISSION_MODES, questionTimeout, loadConfig, paths, readJson, saveConfig, writeJson, type HubConfig, type Session } from '@cchub/core';
+import { ipv4Agent, normalizeMode, normalizeModel, MODEL_ALIASES, MODEL_VERSIONS, modelLabel, PERMISSION_MODES, questionTimeout, loadConfig, paths, readJson, saveConfig, writeJson, type HubConfig, type Session } from '@cchub/core';
 import { describeTool, dialogOnScreen, dialogText, needsUser, TRUST_MSG, type PermissionDecision } from './manager.js';
 import { keyOf, splitKey, type Fleet, type FSession, type NodeApi, type ProjectInfo } from './nodes.js';
 import { chunkMarkdown, mdToTelegramHtml } from './tgformat.js';
@@ -1199,25 +1199,37 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
   }));
   cmd('model', (ctx) => needSession(ctx, async (s, n) => {
     const want = String(ctx.match ?? '').trim();
-    if (!want) {
+    if (!want || /^(all|more|list)$/i.test(want)) {
+      const mark = (m: string) => (s.model === m ? '● ' : '');
       const kb = new InlineKeyboard();
-      for (const m of MODEL_ALIASES) kb.text(`${s.model === m ? '● ' : ''}${m}`, `mdl:${m}`);
-      kb.row().text(`${s.model ? '' : '● '}default (settings)`, 'mdl:default');
-      return ctx.reply(`🧠 ${s.id} model: ${s.model ?? 'default (from settings)'}\nSwitch (Claude restarts on the same conversation, when idle; only this session changes):`, { reply_markup: kb });
+      if (want) { // every version, by family
+        let fam = '';
+        for (const v of MODEL_VERSIONS) {
+          const f = v.label.split(' ')[0];
+          if (fam && f !== fam) kb.row();
+          fam = f;
+          kb.text(`${mark(v.id)}${v.label}`, `mdl:${v.id}`);
+        }
+        kb.row().text(`${s.model ? '' : '● '}default (settings)`, 'mdl:default');
+      } else {
+        for (const m of MODEL_ALIASES) kb.text(`${mark(m)}${m}`, `mdl:${m}`);
+        kb.row().text('📚 All versions', 'mdl:all').text(`${s.model ? '' : '● '}default`, 'mdl:default');
+      }
+      return ctx.reply(`🧠 ${s.id} model: ${modelLabel(s.model)}\n${want ? 'All versions' : 'Latest of each family (📚 for older versions)'}. Switching restarts Claude on the same conversation, when idle; only this session changes. Any id works too: /model claude-opus-4-7`, { reply_markup: kb });
     }
     const model = /^(default|off|reset)$/i.test(want) ? 'default' : normalizeModel(want);
     if (!model) return ctx.reply(`Bad model "${want}". Use ${MODEL_ALIASES.join(', ')}, default, or a full model id.`);
-    if ((s.model ?? 'default') === model) return ctx.reply(`🧠 ${s.id} already runs on ${model}.`);
+    if ((s.model ?? 'default') === model) return ctx.reply(`🧠 ${s.id} already runs on ${modelLabel(model)}.`);
     const why = s.status === 'exited' ? undefined : reloadBlocker(s);
     if (why) return ctx.reply(`⏳ ${why}.`);
-    await ctx.reply(`🔄 ${s.id} → ${model}. Restarting on the same conversation…`);
+    await ctx.reply(`🔄 ${s.id} → ${model === 'default' ? 'default model' : modelLabel(model)}. Restarting on the same conversation…`);
     let done: Session;
     try { done = await n.setModel(s.id, model); }
     catch (e: any) {
       if (!/unknown method/.test(e.message)) throw e;
       return ctx.reply(`❌ cchub on ${s.machine} is too old for /model — /upgrade first.`);
     }
-    return ctx.reply(`✅ ${s.id} runs on ${done.model ?? 'the default model'}. It is starting; type when it is idle (/status).`);
+    return ctx.reply(`✅ ${s.id} runs on ${modelLabel(done.model)}. It is starting; type when it is idle (/status).`);
   }));
   cmd('projmode', async (ctx) => {
     const args = String(ctx.match ?? '').trim().split(/\s+/).filter(Boolean);

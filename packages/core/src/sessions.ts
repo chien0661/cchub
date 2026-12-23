@@ -616,6 +616,16 @@ export function modelOf(args: string[] | undefined): string | undefined {
 
 /** Model aliases offered on Telegram; any full model id is accepted too. */
 export const MODEL_ALIASES = ['fable', 'opus', 'sonnet', 'haiku'] as const;
+/** Every version Claude Code's /model picker offers (checked with claude --model), newest first per family. */
+export const MODEL_VERSIONS: { id: string; label: string }[] = [
+  { id: 'claude-fable-5-2', label: 'Fable 5.2' }, { id: 'claude-fable-5-1', label: 'Fable 5.1' }, { id: 'claude-fable-5', label: 'Fable 5' },
+  { id: 'claude-opus-5-6', label: 'Opus 5.6' }, { id: 'claude-opus-5-5', label: 'Opus 5.5' }, { id: 'claude-opus-5', label: 'Opus 5' },
+  { id: 'claude-opus-4-8', label: 'Opus 4.8' }, { id: 'claude-opus-4-7', label: 'Opus 4.7' }, { id: 'claude-opus-4-6', label: 'Opus 4.6' },
+  { id: 'claude-sonnet-5-6', label: 'Sonnet 5.6' }, { id: 'claude-sonnet-5-5', label: 'Sonnet 5.5' }, { id: 'claude-sonnet-5', label: 'Sonnet 5' }, { id: 'claude-sonnet-4-6', label: 'Sonnet 4.6' },
+  { id: 'claude-haiku-5-5', label: 'Haiku 5.5' }, { id: 'claude-haiku-4-5', label: 'Haiku 4.5' },
+];
+/** Short name of a model for messages: "Opus 4.7" for its id, else as given. */
+export const modelLabel = (m: string | undefined) => (m ? MODEL_VERSIONS.find((v) => v.id === m)?.label ?? m : 'default (from settings)');
 /** A model name safe to pass to claude --model, or undefined ("default" clears it). */
 export function normalizeModel(input: string | undefined): string | undefined {
   const t = String(input ?? '').trim();
