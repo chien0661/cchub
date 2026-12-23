@@ -30,6 +30,10 @@ export interface LinkHandle {
   close(): void;
 }
 
+/** How long a message between sessions waits for the hub link before the sender is told it failed. */
+export const RELAY_HOLD_MS = 5 * 60_000;
+const RELAY_QUEUE_MAX = 200;
+
 export function startLink(opts: LinkOptions, mgr: SessionManager, log: Log): LinkHandle {
   const local = new LocalNode(opts.machine, mgr);
   mgr.setRemotePeers([]); // a list left by an earlier run is stale until the hub confirms it
@@ -38,6 +42,8 @@ export function startLink(opts: LinkOptions, mgr: SessionManager, log: Log): Lin
   let delay = 1000;
   let retry: NodeJS.Timeout | undefined;
   let lastError = '';
+  /** Relays held while the link is down; sent on reconnect, failed back to the sender after RELAY_HOLD_MS. */
+  let queued: { e: any; at: number }[] = [];
 
   const connect = () => {
     if (stopped) return;
@@ -56,6 +62,10 @@ export function startLink(opts: LinkOptions, mgr: SessionManager, log: Log): Lin
       peer = p;
       feed();
       log(`link: connected to hub ${opts.url} as "${opts.machine}"`);
+      const held = queued;
+      queued = [];
+      for (const q of held) p.notify('relay', q.e);
+      if (held.length) log(`link: sent ${held.length} message(s) held while the hub was unreachable`);
       p.handler = async (m, a) => {
         if (m === 'state') return { sessions: mgr.list() };
         if (!(NODE_METHODS as readonly string[]).includes(m)) throw new Error(`unknown method ${m}`);
@@ -85,10 +95,20 @@ export function startLink(opts: LinkOptions, mgr: SessionManager, log: Log): Lin
   mgr.on('peer-message', fwd('peer-message'));
   mgr.on('claim-event', fwd('claim-event'));
   mgr.on('duplicate', fwd('duplicate'));
-  mgr.on('relay', (e) => { // without the hub the message cannot travel: tell the sender instead of dropping it
-    if (peer && !peer.closed) peer.notify('relay', e);
-    else mgr.relayFailed(e.project, e.msg, 'the link to the hub is down');
+  mgr.on('relay', (e) => {
+    if (peer && !peer.closed) return peer.notify('relay', e);
+    if (stopped) return mgr.relayFailed(e.project, e.msg, 'the link to the hub is down');
+    // the link drops for seconds on restarts/updates: hold the message and send it when it is back
+    if (queued.length >= RELAY_QUEUE_MAX) return mgr.relayFailed(e.project, e.msg, 'the link to the hub is down (too many messages waiting)');
+    queued.push({ e, at: Date.now() });
   });
+  const expire = setInterval(() => {
+    const old = queued.filter((q) => Date.now() - q.at > RELAY_HOLD_MS);
+    if (!old.length) return;
+    queued = queued.filter((q) => !old.includes(q));
+    for (const q of old) mgr.relayFailed(q.e.project, q.e.msg, `the link to the hub has been down for ${RELAY_HOLD_MS / 60_000} minutes`);
+  }, 15_000);
+  expire.unref();
   mgr.permissionHandler = (s: Session, tool: string, input: any, signal?: AbortSignal) => {
     if (!peer) return Promise.resolve(undefined);
     const p = peer;
@@ -108,6 +128,6 @@ export function startLink(opts: LinkOptions, mgr: SessionManager, log: Log): Lin
   return {
     connected: () => !!peer && !peer.closed,
     call: <T>(m: string, a: unknown[], t?: number) => peer ? peer.call<T>(m, a, t) : Promise.reject(new Error('not connected to the hub')),
-    close() { stopped = true; clearTimeout(retry); peer?.ws.close(); },
+    close() { stopped = true; clearTimeout(retry); clearInterval(expire); peer?.ws.close(); },
   };
 }

@@ -227,6 +227,19 @@ describe('fleet relay between a hub and a node', () => {
     } finally { h.close(); }
   });
 
+  it('holds a message while the hub link is down and sends it on reconnect', async () => {
+    const h = await harness();
+    try {
+      h.fleet.disconnect('win');
+      await until(() => !h.fleet.node('win').online);
+      h.post(h.rootB, 'q1', 'claude-bb22', 'claude-aa11');
+      await wait(300);
+      expect(h.lines(h.rootA).some((l) => l.id === 'q1')).toBe(false);
+      expect(h.lines(h.rootB).some((l) => /not delivered/.test(l.body ?? ''))).toBe(false); // no failure notice for a short drop
+      await until(() => h.lines(h.rootA).some((l) => l.id === 'q1'));
+    } finally { h.close(); }
+  });
+
   it('broadcasts to the other machine and to local peers, with no echo loop', async () => {
     const h = await harness();
     try {
