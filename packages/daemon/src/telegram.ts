@@ -1280,22 +1280,19 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
   cmd('model', (ctx) => needSession(ctx, async (s, n) => {
     const want = String(ctx.match ?? '').trim();
     if (!want || /^(all|more|list)$/i.test(want)) {
-      const mark = (m: string) => (s.model === m ? '● ' : '');
+      // one full-width button per model: whole names, every version, newest first within each family
+      const latest = new Set<string>();
+      for (const v of MODEL_VERSIONS) { const f = v.label.split(' ')[0]; if (![...latest].some((x) => x.startsWith(f))) latest.add(v.label); }
+      const alias = (v: { id: string; label: string }) => (latest.has(v.label) ? v.label.split(' ')[0].toLowerCase() : '');
+      const current = (v: { id: string; label: string }) => s.model === v.id || (!!s.model && s.model === alias(v));
+      const icon: Record<string, string> = { Fable: '🌟', Opus: '🟣', Sonnet: '🔵', Haiku: '🟢' };
       const kb = new InlineKeyboard();
-      if (want) { // every version, by family
-        let fam = '';
-        for (const v of MODEL_VERSIONS) {
-          const f = v.label.split(' ')[0];
-          if (fam && f !== fam) kb.row();
-          fam = f;
-          kb.text(`${mark(v.id)}${v.label}`, `mdl:${v.id}`);
-        }
-        kb.row().text(`${s.model ? '' : '● '}default (settings)`, 'mdl:default');
-      } else {
-        for (const m of MODEL_ALIASES) kb.text(`${mark(m)}${m}`, `mdl:${m}`);
-        kb.row().text('📚 All versions', 'mdl:all').text(`${s.model ? '' : '● '}default`, 'mdl:default');
+      for (const v of MODEL_VERSIONS) {
+        const fam = v.label.split(' ')[0];
+        kb.text(`${current(v) ? '✅ ' : `${icon[fam] ?? '⚪'} `}${v.label}${latest.has(v.label) ? '  (newest)' : ''}`, `mdl:${v.id}`).row();
       }
-      return ctx.reply(`🧠 ${s.id} model: ${modelLabel(s.model)}\n${want ? 'All versions' : 'Latest of each family (📚 for older versions)'}. Switching restarts Claude on the same conversation, when idle; only this session changes. Any id works too: /model claude-opus-4-7`, { reply_markup: kb });
+      kb.text(`${s.model ? '⚙️ ' : '✅ '}Default (from settings)`, 'mdl:default');
+      return ctx.reply(`🧠 Model of ${s.id}: ${modelLabel(s.model)}\nTap one to switch. Claude restarts on the same conversation once it is idle; only this session changes.\nOther ids: /model claude-opus-4-7`, { reply_markup: kb });
     }
     const model = /^(default|off|reset)$/i.test(want) ? 'default' : normalizeModel(want);
     if (!model) return ctx.reply(`Bad model "${want}". Use ${MODEL_ALIASES.join(', ')}, default, or a full model id.`);
