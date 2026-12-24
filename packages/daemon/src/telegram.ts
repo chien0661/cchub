@@ -210,6 +210,13 @@ export function boardText(b: BoardInfo, self?: string, max = 50): string {
 }
 
 /** Bots on api.telegram.org cannot download larger files. */
+/** A failed send, said so the user knows whether to send again. */
+export function sendError(msg: string, machine: string): string {
+  if (/no answer in \d+s/.test(msg)) return `⚠ ${machine} did not answer in time. Your message may still arrive: check with /screen before sending it again.`;
+  if (/did not answer in \d+s/.test(msg)) return `⚠ The terminal (tmux/psmux) on ${machine} is not responding, so your message was NOT sent. Try again in a moment; if it keeps failing, /reload the session.`;
+  return `❌ ${msg}`;
+}
+
 export const CLOUD_MAX_DOWNLOAD = 20 * 1024 * 1024;
 /** A local Bot API server downloads up to 2 GB; files to another machine also cross the hub link. */
 export const LOCAL_MAX_DOWNLOAD = 2000 * 1024 * 1024;
@@ -1704,7 +1711,7 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
       await ctx.react('👀').catch(() => {});
       if (r?.queued) await ctx.reply('⏳ Claude is still starting; your message is queued and goes in as soon as it is ready.');
     } catch (e: any) {
-      await ctx.reply(`❌ ${e.message}`);
+      await ctx.reply(sendError(e.message, s.machine));
     }
   });
 

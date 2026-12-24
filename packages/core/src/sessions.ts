@@ -108,11 +108,15 @@ export function tmuxName(s: string): string {
   return s.replace(/[^A-Za-z0-9_-]/g, '-');
 }
 
+export const MUX_TIMEOUT = 8_000;
+const MUX_START_TIMEOUT = 25_000;
+
 export class Tmux {
   constructor(private socket: string) {}
 
   run(...args: string[]) {
-    return run(muxBinary(), ['-L', this.socket, ...args]);
+    // tmux answers in milliseconds; psmux on Windows can hang. Never let one call block the daemon for long.
+    return run(muxBinary(), ['-L', this.socket, ...args], { timeoutMs: args[0] === 'new-session' ? MUX_START_TIMEOUT : MUX_TIMEOUT });
   }
 
   ok(...args: string[]): string {

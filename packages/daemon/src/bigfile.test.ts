@@ -18,3 +18,12 @@ describe('fileTooBig', () => {
     expect(fileTooBig(2100 * MB, true, false)).toMatch(/2 GB/);
   });
 });
+
+import { sendError } from './telegram.js';
+describe('sendError', () => {
+  it('tells a hub timeout from a hung terminal', () => {
+    expect(sendError('send: no answer in 30s', 'win-native')).toMatch(/may still arrive/);
+    expect(sendError('tmux set-buffer failed: psmux did not answer in 8s', 'win-native')).toMatch(/NOT sent/);
+    expect(sendError('boom', 'x')).toBe('❌ boom');
+  });
+});
