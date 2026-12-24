@@ -60,6 +60,15 @@ describe('SessionManager.hook', () => {
     expect(m.get('st1').lastPrompt).toBe('second');
   });
 
+  it('keeps sessions as they are when the terminal multiplexer does not answer', () => {
+    const m = manager([]);
+    m['sessions'].set('hg1', { id: 'hg1', project: 'p', title: 't', cwd: '/tmp', target: 'p:hg1', status: 'working', createdAt: '', updatedAt: '' });
+    (m as any).tmux.run = () => ({ code: 124, stdout: '', stderr: 'psmux did not answer in 8s' }); // psmux hung
+    m.reconcile();
+    expect(m.get('hg1').status).toBe('working');
+    expect(m.get('hg1').lostAt).toBeUndefined();
+  });
+
   it('marks a session whose window vanished without SessionEnd as lost', () => {
     const m = manager([]);
     m['sessions'].set('bb2', { id: 'bb2', project: 'p', title: 't', cwd: '/tmp', target: 'p:bb2', status: 'working', createdAt: '', updatedAt: '' });

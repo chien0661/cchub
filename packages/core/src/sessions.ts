@@ -129,10 +129,12 @@ export class Tmux {
     return this.run('has-session', '-t', `=${name}`).code === 0;
   }
 
-  /** Live windows as "session:window" -> pane pid / dead flag. */
+  /** Live windows as "session:window" -> pane pid / dead flag. Throws when the multiplexer did not answer:
+   *  an empty list then would mark every running session as exited. */
   windows(): Map<string, { dead: boolean; command: string; pid?: number }> {
     const r = this.run('list-windows', '-a', '-F', '#{session_name}:#{window_name}\t#{pane_dead}\t#{pane_current_command}\t#{pane_pid}');
     const out = new Map<string, { dead: boolean; command: string; pid?: number }>();
+    if (r.code === 124) throw new Error(`tmux list-windows: ${r.stderr}`);
     if (r.code !== 0) return out; // no server running
     for (const line of r.stdout.split('\n').filter(Boolean)) {
       const [t, dead, cmd, pid] = line.split('\t');
@@ -228,7 +230,9 @@ export class Tmux {
     // psmux keeps the last window of a session: end the session then
     if (isWin) {
       const name = target.replace(/^=/, '');
-      if (this.windows().has(name)) this.run('kill-session', '-t', `=${name.split(':')[0]}`);
+      let left = true;
+      try { left = this.windows().has(name); } catch { /* hung: try anyway */ }
+      if (left) this.run('kill-session', '-t', `=${name.split(':')[0]}`);
     }
   }
 }

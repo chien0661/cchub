@@ -128,7 +128,7 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
     // watchers follow the live sessions: started with the first, stopped after the last
     this.on('session', () => { this.bridge.sync(); this.writeRemotePeerFiles(); });
     this.on('removed', () => this.bridge.sync());
-    this.reconcile();
+    try { this.reconcile(); } catch (e: any) { console.log(new Date().toISOString(), "reconcile:", e.message); }
   }
 
   startBridge(): void { this.bridge.start(); }
@@ -504,7 +504,12 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
       this.lastDupScan = Date.now();
       try { this.scanDuplicates(); } catch (e: any) { console.log(new Date().toISOString(), 'duplicate scan:', e.message); }
     }
-    const wins = this.tmux.windows();
+    let wins: ReturnType<Tmux['windows']>;
+    try { wins = this.tmux.windows(); } catch (e: any) {
+      // the terminal multiplexer is hung or slow (psmux under load): keep every session as it is, try next round
+      console.log(new Date().toISOString(), 'reconcile skipped:', e.message);
+      return;
+    }
     for (const s of this.sessions.values()) {
       const w = wins.get(s.target.replace(/^=/, ''));
       const gone = !w || w.dead;
