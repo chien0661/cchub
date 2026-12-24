@@ -155,7 +155,9 @@ export function readPeers(root: string): BridgePeer[] {
   try { files = fs.readdirSync(dir).filter((f) => f.endsWith('.json')); } catch { return []; }
   const out: BridgePeer[] = [];
   for (const f of files) {
-    const p = readJson<any>(path.join(dir, f), null);
+    // a half-written or zero-filled peer file (crash mid-write) must not take the daemon down: skip it
+    let p: any;
+    try { p = readJson<any>(path.join(dir, f), null); } catch { continue; }
     if (!p?.name) continue;
     let alive = false;
     if (p.pid) try { process.kill(p.pid, 0); alive = true; } catch (e: any) { alive = e.code === 'EPERM'; }
