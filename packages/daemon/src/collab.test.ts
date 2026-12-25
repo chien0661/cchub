@@ -240,6 +240,22 @@ describe('fleet relay between a hub and a node', () => {
     } finally { h.close(); }
   });
 
+  it('asks a question again when the hub link drops while it is open', async () => {
+    const h = await harness();
+    try {
+      let asks = 0;
+      let answer: ((d: any) => void) | undefined;
+      h.fleet.permissionHandler = (_s, tool) => { asks++; return new Promise((r) => { if (asks === 2) answer = r; }); };
+      const s = { id: 'bb22', machine: 'win' } as any;
+      const pending = h.nodeMgr.permissionHandler!(s, 'AskUserQuestion', { questions: [] });
+      await until(() => asks === 1);
+      h.fleet.disconnect('win'); // hub restart: the open request is lost on the hub side
+      await until(() => asks === 2, 20_000); // asked again once the node is back
+      answer!({ behavior: 'allow' });
+      expect(await pending).toEqual({ behavior: 'allow' });
+    } finally { h.close(); }
+  }, 30_000);
+
   it('broadcasts to the other machine and to local peers, with no echo loop', async () => {
     const h = await harness();
     try {

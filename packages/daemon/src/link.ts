@@ -109,14 +109,35 @@ export function startLink(opts: LinkOptions, mgr: SessionManager, log: Log): Lin
     for (const q of old) mgr.relayFailed(q.e.project, q.e.msg, `the link to the hub has been down for ${RELAY_HOLD_MS / 60_000} minutes`);
   }, 15_000);
   expire.unref();
-  mgr.permissionHandler = (s: Session, tool: string, input: any, signal?: AbortSignal, context?: string) => {
-    if (!peer) return Promise.resolve(undefined);
-    const p = peer;
+  /** The open link, waiting up to `ms` for it to come back (hub restarts and updates drop it for seconds). */
+  const livePeer = async (ms: number, signal?: AbortSignal): Promise<Peer | undefined> => {
+    const until = Date.now() + ms;
+    while (!stopped && !signal?.aborted) {
+      if (peer && !peer.closed) return peer;
+      if (Date.now() > until) return undefined;
+      await new Promise((r) => setTimeout(r, 1000));
+    }
+    return undefined;
+  };
+  mgr.permissionHandler = async (s: Session, tool: string, input: any, signal?: AbortSignal, context?: string) => {
+    const timeoutMs = (questionTimeout({ telegram: { permissionTimeout: opts.permissionTimeout, questionTimeout: opts.questionTimeout } }) + 5) * 1000;
     const reqId = crypto.randomBytes(6).toString('hex');
-    signal?.addEventListener('abort', () => p.notify('permission-cancel', reqId), { once: true });
-    return p.call<PermissionDecision | null>('permission', [s.id, tool, input, reqId, context], (questionTimeout({ telegram: { permissionTimeout: opts.permissionTimeout, questionTimeout: opts.questionTimeout } }) + 5) * 1000)
-      .then((d) => d ?? undefined)
-      .catch(() => undefined);
+    let current: Peer | undefined;
+    signal?.addEventListener('abort', () => current?.notify('permission-cancel', reqId), { once: true });
+    // if the link drops while the question is open (hub restart), ask again once it is back instead of
+    // leaving the question in the terminal only; give up after the relay hold time without a hub
+    for (let attempt = 0; attempt < 20; attempt++) {
+      current = await livePeer(attempt === 0 ? 15_000 : RELAY_HOLD_MS, signal);
+      if (!current) return undefined;
+      try {
+        const d = await current.call<PermissionDecision | null>('permission', [s.id, tool, input, reqId, context], timeoutMs);
+        return d ?? undefined;
+      } catch (e: any) {
+        if (signal?.aborted || !/link closed/.test(String(e?.message))) return undefined;
+        log(`link: ${tool} request for ${s.id} interrupted by a link drop; asking again when the hub is back`);
+      }
+    }
+    return undefined;
   };
 
   mgr.deliverHandler = (s: Session, msg) => {
