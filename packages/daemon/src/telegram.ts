@@ -659,6 +659,18 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
     .text('🖥 Screen', 'm:screen').text('↵ Enter', 'k:Enter').text('⎋ Esc', 'k:Escape').row()
     .text('↑', 'k:Up').text('↓', 'k:Down').text('1', 'k:1').text('2', 'k:2').text('3', 'k:3').row()
     .text('␣ Space', 'k:Space').text('⇥ Tab', 'k:Tab').text('4', 'k:4').text('5', 'k:5');
+  /** A remote control under /screen: keys go to the terminal, then the message shows the new screen. */
+  const screenKeys = () => new InlineKeyboard()
+    .text('↑', 'sk:Up').text('↓', 'sk:Down').text('←', 'sk:Left').text('→', 'sk:Right').row()
+    .text('⇞ PgUp', 'sk:PageUp').text('⇟ PgDn', 'sk:PageDown').text('↵ Enter', 'sk:Enter').text('⎋ Esc', 'sk:Escape').row()
+    .text('1', 'sk:1').text('2', 'sk:2').text('3', 'sk:3').text('4', 'sk:4').text('⇥ Tab', 'sk:Tab').text('␣', 'sk:Space').row()
+    .text('🔄 Refresh', 'sk:refresh');
+  const screenMessage = (id: string, screen: string) => {
+    let text = tidyScreen(screen) || '(empty)';
+    if (text.length > 3600) text = `…${text.slice(text.length - 3600)}`;
+    const dialog = dialogOnScreen(screen) ? '🟠 A dialog is open: ↑ ↓ then ↵ Enter, or a number; ⎋ Esc closes it.' : 'Keys below go to the terminal; the screen refreshes after each one. To answer Claude, just type in this topic.';
+    return `🖥 ${id} · ${new Date().toTimeString().slice(0, 8)}\n\n${text}\n\n${dialog}`;
+  };
   const escHtml = (t: string) => t.slice(0, 3000).replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]!));
   const pre = (t: string) => `<pre>${t.slice(0, 3000).replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]!))}</pre>`;
   const lastNotice = new Map<string, { text: string; at: number }>();
@@ -1082,14 +1094,8 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
       for (const part of chunk(text || '(empty)', 3800)) await ctx.reply('```\n' + part.replace(/```/g, "'''") + '\n```', { parse_mode: 'Markdown' }).catch(() => ctx.reply(part));
       return;
     }
-    const text = tidyScreen(screen);
-    const parts = chunk(text || '(empty)', 3800);
-    const dialog = dialogOnScreen(screen);
-    for (const [i, part] of parts.entries()) {
-      const last = i === parts.length - 1;
-      const tail = last ? (dialog ? '\n\n🟠 A dialog is open: pick with the buttons (↑ ↓ then ↵, or a number; ⎋ Esc closes it).' : '\n\n(/screen raw = exact terminal)') : '';
-      await ctx.reply(`${i === 0 ? `🖥 ${s.id} screen:\n\n` : ''}${part}${tail}`, { link_preview_options: { is_disabled: true }, ...(last && dialog ? { reply_markup: dialogKeys() } : {}) });
-    }
+    // one message you can drive: every key press refreshes it in place
+    await ctx.reply(screenMessage(s.id, screen), { link_preview_options: { is_disabled: true }, reply_markup: screenKeys() });
   }));
   cmd('esc', (ctx) => needSession(ctx, async (s, n) => { await n.interrupt(s.id); return ctx.reply('⎋ Esc sent'); }));
   cmd('compact', (ctx) => needSession(ctx, async (s, n) => {
@@ -1654,6 +1660,16 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
         if (!o || !s) return ctx.answerCallbackQuery({ text: 'Original no longer available' });
         await ctx.answerCallbackQuery();
         await postLong(s, o.text, '📄 ');
+        return;
+      }
+      if (kind === 'sk') {
+        const s = inSession(ctx);
+        if (!s) return ctx.answerCallbackQuery({ text: 'Session not found' });
+        const node = nodeOf(s);
+        if (rest !== 'refresh') { await node.keys(s.id, [rest]); await new Promise((r) => setTimeout(r, 800)); }
+        await ctx.answerCallbackQuery({ text: rest === 'refresh' ? '🔄' : `⌨ ${rest}` });
+        const screen = await node.screen(s.id, 60).catch(() => '');
+        await ctx.editMessageText(screenMessage(s.id, screen), { link_preview_options: { is_disabled: true }, reply_markup: screenKeys() }).catch(() => {});
         return;
       }
       if (kind === 'k') {
