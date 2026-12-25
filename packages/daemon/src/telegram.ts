@@ -83,17 +83,33 @@ export function requestSig(tool: string, input: unknown): string {
   return crypto.createHash('sha1').update(tool + '\0' + JSON.stringify(input ?? null)).digest('hex');
 }
 
+/** Room for one message: Telegram allows 4096 characters; keep space for the "waiting: Q1, Q2" line. */
+export const QUESTION_ROOM = 3800;
+/** Shorten the context (never the question or its options) so the whole message fits. */
+export function fitContext(context: string, room: number): string {
+  if (!context || room < 80) return '';
+  return context.length <= room ? context : `${context.slice(0, room - 1)}…`;
+}
+
 export function questionText(q: Question, prefix = '', context = ''): string {
-  const opts = (q.options ?? []).map((o, j) => `${j + 1}. ${o.label}${o.description ? ` — ${o.description}` : ''}`).join('\n');
+  let opts = (q.options ?? []).map((o, j) => `${j + 1}. ${o.label}${o.description ? ` — ${o.description}` : ''}`).join('\n');
   const hint = q.multiSelect ? 'Tap the options you want, then ✅ Done. Or type the numbers (1,3) or your own answer.' : 'Tap an option, or type its number or your own answer.';
-  const ctx = context ? `${context.slice(0, 1200)}\n\n` : '';
-  return `${ctx}❓ ${prefix}${q.header ? `[${q.header}] ` : ''}${q.question}\n\n${opts}\n\n${hint}`.slice(0, 4000);
+  let head = `❓ ${prefix}${q.header ? `[${q.header}] ` : ''}${q.question}`;
+  if (head.length + opts.length + hint.length + 4 > QUESTION_ROOM) { // huge: shorten descriptions first, then the question
+    opts = (q.options ?? []).map((o, j) => `${j + 1}. ${o.label}${o.description ? ` — ${o.description.slice(0, 160)}` : ''}`).join('\n').slice(0, 2400);
+    head = head.slice(0, Math.max(200, QUESTION_ROOM - opts.length - hint.length - 6));
+  }
+  const body = `${head}\n\n${opts}\n\n${hint}`;
+  const ctx = fitContext(context, QUESTION_ROOM - body.length - 2);
+  return ctx ? `${ctx}\n\n${body}` : body;
 }
 
 /** The list of all questions of a set, sent before the first one. */
-export function questionsOverview(qs: Question[], context = ''): string {
-  const list = qs.map((q, i) => `${i + 1}. ${q.header ? `[${q.header}] ` : ''}${q.question}`).join('\n');
-  return `${context ? `${context.slice(0, 1200)}\n\n` : ''}📋 Claude has ${qs.length} questions for you; they come one at a time below:\n${list}`.slice(0, 4000);
+export function questionsOverview(qs: Question[], context = '', codes: string[] = []): string {
+  const list = qs.map((q, i) => `${codes[i] ?? `${i + 1}.`} ${q.header ? `[${q.header}] ` : ''}${q.question.length > 300 ? `${q.question.slice(0, 300)}…` : q.question}`).join('\n').slice(0, 2600);
+  const body = `📋 Claude has ${qs.length} questions for you; they come one at a time below:\n${list}`;
+  const ctx = fitContext(context, QUESTION_ROOM - body.length - 2);
+  return ctx ? `${ctx}\n\n${body}` : body;
 }
 
 function questionKeyboard(id: string, st: QuestionState): InlineKeyboard {
@@ -359,7 +375,7 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
     return `Q${n}`;
   }
   /** "⏳ Waiting: Q1, Q2" when more than one request is open in the topic. */
-  const waitingLine = (key: string) => { const l = openIn(key); return l.length > 1 ? `\n\n⏳ Waiting for you here: ${l.map((r) => r.code).join(', ')}. Answer by tapping, or type "Q2: …".` : ''; };
+  const waitingLine = (key: string) => { const l = openIn(key); return l.length > 1 ? `\n\n⏳ Waiting for you here: ${l.map((r) => r.code).join(', ')}. Answer by tapping, or type "${l[l.length - 1].code}: …".` : ''; };
   /** Ids of the bot's messages per topic (newest last), to tell whether an open request is still at the bottom. */
   const sentIn = new Map<number, number[]>();
   const reqMsgIds = new Set<number>();
@@ -756,20 +772,20 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
     const deadline = Date.now() + questionTimeout(loadConfig()) * 1000; // per question set, longer than Allow/Deny: questions need thought
     const answers: Record<string, string> = {};
     // several questions: list them all first (with what Claude said), then ask one by one
-    if (qs.length > 1) await sendToSession(s, questionsOverview(qs, context ?? ''), { disable_notification: true });
+    const codes = qs.map(() => newCode(keyOf(s))); // the set's codes up front, so the list and the questions match
+    if (qs.length > 1) await sendToSession(s, questionsOverview(qs, context ?? '', codes), { disable_notification: true });
     for (const [i, q] of qs.entries()) {
       if (signal?.aborted) return undefined;
-      const a = await askQuestion(s, q, qs.length > 1 ? `(${i + 1}/${qs.length}) ` : '', deadline, sig, signal, qs.length > 1 ? '' : context ?? '');
+      const a = await askQuestion(s, q, qs.length > 1 ? `(${i + 1}/${qs.length}) ` : '', deadline, sig, signal, qs.length > 1 ? '' : context ?? '', codes[i]);
       if (a === undefined) return undefined;
       answers[q.question] = a;
     }
     return { behavior: 'allow', updatedInput: { ...input, answers } };
   }
 
-  function askQuestion(s: FSession, q: Question, prefix: string, deadline: number, sig: string, signal?: AbortSignal, context = ''): Promise<string | undefined> {
+  function askQuestion(s: FSession, q: Question, prefix: string, deadline: number, sig: string, signal?: AbortSignal, context = '', code = newCode(keyOf(s))): Promise<string | undefined> {
     return new Promise((resolve) => {
       const id = crypto.randomBytes(4).toString('hex');
-      const code = newCode(keyOf(s));
       const text = questionText(q, `${code} · ${prefix}`, context);
       const finish = (a: string | undefined, note: string) => {
         const st = questions.get(id);

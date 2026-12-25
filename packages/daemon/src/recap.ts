@@ -73,12 +73,20 @@ export function questionContext(file: string | undefined, maxChars = 900): strin
     const c = d.message?.content;
     const text = (typeof c === 'string' ? c
       : Array.isArray(c) ? c.filter((b: any) => b?.type === 'text' && typeof b.text === 'string').map((b: any) => b.text).join('\n') : '').trim();
-    if (!text || /^<(command-|local-command|system-reminder)/.test(text)) continue;
+    if (!text) continue;
+    // injected entries (task notifications, hook context, commands, reminders) are not the user's words
+    if (/^<[a-z][\w-]*[\s>]/i.test(text)) continue;
     if (d.type === 'user') { prompt = text; said = []; } // a new turn
     else { said.push(text); lastSaid = text; }
   }
-  let ctx = (said.length ? said.join('\n\n') : lastSaid).trim();
-  if (ctx.length > maxChars) ctx = `…${ctx.slice(ctx.length - maxChars)}`;
+  // the newest paragraphs that fit: the explanation right before the question matters most
+  const paras = (said.length ? said.join('\n\n') : lastSaid).split(/\n\s*\n/).map((x) => x.trim()).filter(Boolean);
+  let ctx = '';
+  for (let i = paras.length - 1; i >= 0; i--) {
+    const next = ctx ? `${paras[i]}\n\n${ctx}` : paras[i];
+    if (next.length > maxChars) { if (!ctx) ctx = `…${paras[i].slice(paras[i].length - maxChars)}`; else ctx = `…\n\n${ctx}`; break; }
+    ctx = next;
+  }
   const p = prompt.replace(/\s+/g, ' ').trim();
   return [p ? `🗣 You: ${p.length > 200 ? `${p.slice(0, 200)}…` : p}` : '', ctx ? `💬 Claude: ${ctx}` : ''].filter(Boolean).join('\n');
 }

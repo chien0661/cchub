@@ -36,7 +36,35 @@ describe('question messages', () => {
   });
 });
 
+describe('long questions', () => {
+  it('stay under the Telegram limit and keep every option', () => {
+    const q = { question: 'Q? '.repeat(300), options: Array.from({ length: 4 }, (_, i) => ({ label: `Option ${i + 1}`, description: 'detail '.repeat(150) })) };
+    const t = questionText(q, 'Q1 · ', 'context '.repeat(1000));
+    expect(t.length).toBeLessThanOrEqual(3800);
+    for (let i = 1; i <= 4; i++) expect(t).toContain(`${i}. Option ${i}`);
+    expect(t).toContain('Tap an option');
+    const short = questionText({ question: 'Ok?', options: [{ label: 'Yes' }] }, '', 'context '.repeat(1000));
+    expect(short.length).toBeLessThanOrEqual(3800);
+    expect(short.endsWith('Tap an option, or type its number or your own answer.')).toBe(true);
+  });
+});
+
 describe('questionContext', () => {
+  it('ignores injected entries such as background task notices', () => {
+    const f = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'qc-')), 't.jsonl');
+    const line = (o: object) => JSON.stringify(o) + '\n';
+    fs.writeFileSync(f,
+      line({ type: 'user', message: { content: 'chạy tiếp đi' } }) +
+      line({ type: 'assistant', message: { content: [{ type: 'text', text: 'TASK-020 có 4 câu cần bạn chốt.' }] } }) +
+      line({ type: 'user', message: { content: '<task-notification> <task-id>a1</task-id> done' } }) +
+      line({ type: 'assistant', message: { content: [{ type: 'text', text: 'Agent xong. Câu đầu tiên về nháp.' }] } }));
+    const c = questionContext(f);
+    expect(c).toContain('🗣 You: chạy tiếp đi');
+    expect(c).toContain('TASK-020 có 4 câu');
+    expect(c).toContain('Câu đầu tiên về nháp');
+    expect(c).not.toContain('task-notification');
+  });
+
   it('takes what Claude said in the current turn and the prompt that started it', () => {
     const f = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'qc-')), 't.jsonl');
     const line = (o: object) => JSON.stringify(o) + '\n';
