@@ -201,7 +201,7 @@ describe('SessionManager.hook', () => {
 describe('questionText', () => {
   it('lists the question with numbered options and a hint', () => {
     const t = questionText({ question: 'Pick one?', header: 'Mode', options: [{ label: 'A', description: 'first' }, { label: 'B' }] }, '(1/2) ');
-    expect(t).toBe('❓ (1/2) [Mode] Pick one?\n\n1. A — first\n2. B\n\nTap an option, or reply with text for another answer.');
+    expect(t).toBe('❓ (1/2) [Mode] Pick one?\n\n1. A — first\n2. B\n\nTap an option, or type its number or your own answer.');
     expect(questionText({ question: 'Many?', multiSelect: true, options: [{ label: 'x' }] })).toContain('then ✅ Done');
   });
 });

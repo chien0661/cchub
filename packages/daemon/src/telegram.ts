@@ -64,15 +64,36 @@ const saveState = (s: TgState) => writeJson(stateFile(), s);
 export interface Question { question: string; header?: string; multiSelect?: boolean; options?: { label: string; description?: string }[] }
 interface QuestionState { key: string; sig: string; options: string[]; multi: boolean; selected: Set<number>; messageId?: number; answer: (a: string | undefined) => void; close: (note: string) => void }
 
+/** A typed answer to a question: option numbers ("2", "1,3") pick those options, anything else is a free answer. */
+export function typedAnswer(text: string, options: string[], multi: boolean): string {
+  const t = text.trim();
+  const nums = /^\d+(\s*[,;\s]\s*\d+)*$/.test(t) ? t.split(/[,;\s]+/).map(Number) : [];
+  if (nums.length && nums.every((n) => n >= 1 && n <= options.length) && (multi || nums.length === 1)) return [...new Set(nums)].sort((a, b) => a - b).map((n) => options[n - 1]).join(', ');
+  return t;
+}
+
+/** "Q2: allow" / "q1 2" -> code and the rest. */
+export function codedAnswer(text: string): { code: string; rest: string } | undefined {
+  const m = /^\s*[Qq](\d{1,3})\s*[:.)\-–]?\s+([\s\S]+)$/.exec(text) ?? /^\s*[Qq](\d{1,3})\s*[:.)\-–]\s*([\s\S]+)$/.exec(text);
+  return m ? { code: `Q${m[1]}`, rest: m[2].trim() } : undefined;
+}
+
 /** Identifies a request so a retry of the same one (same tool, same input) can replace the old message. */
 export function requestSig(tool: string, input: unknown): string {
   return crypto.createHash('sha1').update(tool + '\0' + JSON.stringify(input ?? null)).digest('hex');
 }
 
-export function questionText(q: Question, prefix = ''): string {
+export function questionText(q: Question, prefix = '', context = ''): string {
   const opts = (q.options ?? []).map((o, j) => `${j + 1}. ${o.label}${o.description ? ` — ${o.description}` : ''}`).join('\n');
-  const hint = q.multiSelect ? 'Tap the options you want, then ✅ Done. Or reply with text for another answer.' : 'Tap an option, or reply with text for another answer.';
-  return `❓ ${prefix}${q.header ? `[${q.header}] ` : ''}${q.question}\n\n${opts}\n\n${hint}`.slice(0, 4000);
+  const hint = q.multiSelect ? 'Tap the options you want, then ✅ Done. Or type the numbers (1,3) or your own answer.' : 'Tap an option, or type its number or your own answer.';
+  const ctx = context ? `${context.slice(0, 1200)}\n\n` : '';
+  return `${ctx}❓ ${prefix}${q.header ? `[${q.header}] ` : ''}${q.question}\n\n${opts}\n\n${hint}`.slice(0, 4000);
+}
+
+/** The list of all questions of a set, sent before the first one. */
+export function questionsOverview(qs: Question[], context = ''): string {
+  const list = qs.map((q, i) => `${i + 1}. ${q.header ? `[${q.header}] ` : ''}${q.question}`).join('\n');
+  return `${context ? `${context.slice(0, 1200)}\n\n` : ''}📋 Claude has ${qs.length} questions for you; they come one at a time below:\n${list}`.slice(0, 4000);
 }
 
 function questionKeyboard(id: string, st: QuestionState): InlineKeyboard {
@@ -180,6 +201,7 @@ In General:
   /model [opus|sonnet|haiku|fable|default] — switch this session's model (restarts on the same conversation)
   /recap — short catch-up of a long session (goal, status, decisions, what needs you), pinned at the top
   /pending — questions and approvals still waiting for you, with links (open ones are also pinned)
+  Answering: tap the buttons, or type — "2" picks option 2, "Q2: allow" / "Q3: 1,3" answers that request, a reply to a question answers it. Open ones move back to the bottom when newer messages push them up.
   /tasks [project] [all|done|todo|<status>|bug|high] [by type|priority] — tasks grouped by status; tap an id to change status or start a session on it
   /projmode [mode|off] — default mode for new sessions of this project (also: /projmode machine:project mode)
   /reload — Claude quits and resumes the same conversation, loading skills/plugins/MCP again (when idle)
@@ -322,6 +344,27 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
     for (const r of [...pending.values(), ...questions.values()]) if (r.key === key && (sig === undefined || r.sig === sig)) r.close(note);
   }
 
+  /** Open requests by topic: numbered Q1, Q2… and kept at the bottom of the topic. */
+  interface OpenReq { id: string; s: FSession; key: string; code: string; at: number; render: () => { text: string; kb: InlineKeyboard }; msg: () => number | undefined; setMsg: (m: number) => void; typed: (text: string) => string | undefined }
+  const openReqs = new Map<string, OpenReq>();
+  const codeCounter = new Map<string, number>();
+  const openIn = (key: string) => [...openReqs.values()].filter((r) => r.key === key).sort((a, b) => a.at - b.at);
+  const lastCodeAt = new Map<string, number>();
+  /** Q1, Q2…: back to Q1 only after the topic had nothing open for 10 minutes (a question set keeps counting). */
+  function newCode(key: string): string {
+    if (!openIn(key).length && Date.now() - (lastCodeAt.get(key) ?? 0) > 10 * 60_000) codeCounter.set(key, 0);
+    const n = (codeCounter.get(key) ?? 0) + 1;
+    codeCounter.set(key, n);
+    lastCodeAt.set(key, Date.now());
+    return `Q${n}`;
+  }
+  /** "⏳ Waiting: Q1, Q2" when more than one request is open in the topic. */
+  const waitingLine = (key: string) => { const l = openIn(key); return l.length > 1 ? `\n\n⏳ Waiting for you here: ${l.map((r) => r.code).join(', ')}. Answer by tapping, or type "Q2: …".` : ''; };
+  /** Ids of the bot's messages per topic (newest last), to tell whether an open request is still at the bottom. */
+  const sentIn = new Map<number, number[]>();
+  const reqMsgIds = new Set<number>();
+  const repostTimers = new Map<number, { timer: NodeJS.Timeout; first: number }>();
+
   const allowed = (id?: number) => !!id && loadConfig().telegram.allowedUsers.includes(id);
   const chatId = () => loadConfig().telegram.chatId;
   const keyForThread = (thread?: number) => thread ? Object.entries(state.topics).find(([, t]) => t === thread)?.[0] : undefined;
@@ -339,6 +382,60 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
     if (!chat || !thread) return undefined;
     return safe('send', () => bot.api.sendMessage(chat, text, { message_thread_id: thread, ...extra } as any));
   }
+  /** Move a topic's open requests below newer messages: send a fresh copy, delete the old one. */
+  async function repostOpen(key: string, thread: number, notify = false): Promise<void> {
+    const list = openIn(key);
+    if (!list.length) return;
+    const ids = sentIn.get(thread) ?? [];
+    const lastOther = Math.max(0, ...ids.filter((id) => !reqMsgIds.has(id)));
+    const firstReq = Math.min(...list.map((r) => r.msg() ?? 0));
+    if (!notify && firstReq > lastOther) return; // already the newest messages
+    const chat = chatId();
+    for (const r of list) {
+      const old = r.msg();
+      const { text, kb } = r.render();
+      const m = await sendToSession(r.s, notify ? `⏰ Still waiting · ${text}` : text, { reply_markup: kb, disable_notification: !notify });
+      if (!m || !openReqs.has(r.id)) { if (m && chat) void bot.api.deleteMessage(chat, m.message_id).catch(() => {}); continue; }
+      reqMsgIds.add(m.message_id);
+      r.setMsg(m.message_id);
+      pin(m.message_id);
+      if (old && chat) {
+        unpin(old);
+        reqMsgIds.delete(old);
+        await bot.api.deleteMessage(chat, old).catch(() => bot.api.editMessageText(chat, old, `${text.split('\n')[0]}\n\n⬇ Moved down: answer the copy below.`).catch(() => {}));
+      }
+    }
+  }
+  /** After the bot posts in a topic with open requests, move them back to the bottom once the topic is quiet. */
+  function scheduleRepost(thread: number): void {
+    const key = keyForThread(thread);
+    if (!key || !openIn(key).length) return;
+    const t = repostTimers.get(thread);
+    const first = t?.first ?? Date.now();
+    if (t) clearTimeout(t.timer);
+    const wait = Math.max(0, Math.min(8_000, first + 60_000 - Date.now())); // 8 s of quiet, at most a minute late
+    const timer = setTimeout(() => { repostTimers.delete(thread); void repostOpen(key, thread).catch((e) => log('telegram repost:', e.message)); }, wait);
+    timer.unref?.();
+    repostTimers.set(thread, { timer, first });
+  }
+  bot.api.config.use(async (prev, method, payload, signal) => {
+    const res = await prev(method, payload, signal);
+    const thread = (payload as any)?.message_thread_id;
+    if (res.ok && thread && /^send/.test(method) && method !== 'sendChatAction') {
+      const r: any = res.result;
+      const id = Array.isArray(r) ? r[r.length - 1]?.message_id : r?.message_id;
+      if (id) {
+        const l = sentIn.get(thread) ?? [];
+        l.push(id);
+        if (l.length > 50) l.splice(0, l.length - 50);
+        sentIn.set(thread, l);
+        // a request's own message is registered right after this returns: look again a tick later
+        setImmediate(() => { if (!reqMsgIds.has(id)) scheduleRepost(thread); });
+      }
+    }
+    return res;
+  });
+
   /** Pinned messages stay at the top of the topic, so open questions do not scroll away (needs "Pin messages"). */
   const pin = (msgId: number | undefined) => { const c = chatId(); if (c && msgId) void bot.api.pinChatMessage(c, msgId, { disable_notification: true }).catch(() => {}); };
   const unpin = (msgId: number | undefined) => { const c = chatId(); if (c && msgId) void bot.api.unpinChatMessage(c, msgId).catch(() => {}); };
@@ -630,8 +727,10 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
     let timer: NodeJS.Timeout;
     const tick = (delay: number) => {
       timer = setTimeout(() => {
+        const thread = state.topics[keyOf(s)];
         const id = messageId();
-        void sendToSession(s, '⏰ Claude is still waiting for your answer above.', id ? { reply_parameters: { message_id: id, allow_sending_without_reply: true } } : {});
+        if (thread) void repostOpen(keyOf(s), thread, true).catch(() => {});
+        else void sendToSession(s, '⏰ Claude is still waiting for your answer above.', id ? { reply_parameters: { message_id: id, allow_sending_without_reply: true } } : {});
         tick(4 * 3600_000);
       }, delay);
       timer.unref();
@@ -641,38 +740,43 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
   }
 
   // ---------- remote permission approvals ----------
-  fleet.permissionHandler = (s, tool, input, signal) => {
+  fleet.permissionHandler = (s, tool, input, signal, context) => {
     if (!chatId() || !state.topics[keyOf(s)]) return Promise.resolve(undefined);
     if (signal?.aborted) return Promise.resolve(undefined);
     // the same request again (Claude's hook retried after a daemon restart): the old message is dead
     const sig = requestSig(tool, input);
     closeRequests(keyOf(s), AGAIN, sig);
-    if (tool === 'AskUserQuestion' && Array.isArray(input?.questions) && input.questions.length) return askQuestions(s, input, sig, signal);
+    if (tool === 'AskUserQuestion' && Array.isArray(input?.questions) && input.questions.length) return askQuestions(s, input, sig, signal, context);
     return askPermission(s, tool, input, sig, signal);
   };
 
   /** Ask each question in turn; all answered -> allow with { questions, answers }, else back to the terminal. */
-  async function askQuestions(s: FSession, input: any, sig: string, signal?: AbortSignal): Promise<PermissionDecision | undefined> {
+  async function askQuestions(s: FSession, input: any, sig: string, signal?: AbortSignal, context?: string): Promise<PermissionDecision | undefined> {
     const qs: Question[] = input.questions;
     const deadline = Date.now() + questionTimeout(loadConfig()) * 1000; // per question set, longer than Allow/Deny: questions need thought
     const answers: Record<string, string> = {};
+    // several questions: list them all first (with what Claude said), then ask one by one
+    if (qs.length > 1) await sendToSession(s, questionsOverview(qs, context ?? ''), { disable_notification: true });
     for (const [i, q] of qs.entries()) {
       if (signal?.aborted) return undefined;
-      const a = await askQuestion(s, q, qs.length > 1 ? `(${i + 1}/${qs.length}) ` : '', deadline, sig, signal);
+      const a = await askQuestion(s, q, qs.length > 1 ? `(${i + 1}/${qs.length}) ` : '', deadline, sig, signal, qs.length > 1 ? '' : context ?? '');
       if (a === undefined) return undefined;
       answers[q.question] = a;
     }
     return { behavior: 'allow', updatedInput: { ...input, answers } };
   }
 
-  function askQuestion(s: FSession, q: Question, prefix: string, deadline: number, sig: string, signal?: AbortSignal): Promise<string | undefined> {
+  function askQuestion(s: FSession, q: Question, prefix: string, deadline: number, sig: string, signal?: AbortSignal, context = ''): Promise<string | undefined> {
     return new Promise((resolve) => {
       const id = crypto.randomBytes(4).toString('hex');
-      const text = questionText(q, prefix);
+      const code = newCode(keyOf(s));
+      const text = questionText(q, `${code} · ${prefix}`, context);
       const finish = (a: string | undefined, note: string) => {
         const st = questions.get(id);
         if (!st) return;
         questions.delete(id);
+        openReqs.delete(id);
+        if (st.messageId) reqMsgIds.delete(st.messageId);
         clearTimeout(timer);
         stopReminder();
         signal?.removeEventListener('abort', onAbort);
@@ -694,8 +798,15 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
         answer: (a) => finish(a, a === undefined ? '↩ Answer it in the terminal.' : `✅ ${a}`),
       };
       questions.set(id, st);
+      openReqs.set(id, {
+        id, s, key: st.key, code, at: Date.now(),
+        render: () => ({ text: `${text}${waitingLine(st.key)}`, kb: questionKeyboard(id, st) }),
+        msg: () => st.messageId,
+        setMsg: (m) => { st.messageId = m; },
+        typed: (t) => { st.answer(typedAnswer(t, st.options, st.multi)); return undefined; },
+      });
       stopReminder = remindLater(s, () => st.messageId);
-      void sendToSession(s, text, { reply_markup: questionKeyboard(id, st) }).then((m) => { if (m && questions.get(id)) { st.messageId = m.message_id; pin(m.message_id); } });
+      void sendToSession(s, `${text}${waitingLine(st.key)}`, { reply_markup: questionKeyboard(id, st) }).then((m) => { if (m && questions.get(id)) { st.messageId = m.message_id; reqMsgIds.add(m.message_id); pin(m.message_id); } });
     });
   }
 
@@ -711,6 +822,8 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
       const p = pending.get(id);
       if (!p) return;
       pending.delete(id);
+      openReqs.delete(id);
+      if (p.messageId) reqMsgIds.delete(p.messageId);
       clearTimeout(timer);
       stopReminder();
       signal?.removeEventListener('abort', onAbort);
@@ -720,10 +833,24 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
     };
     const onAbort = () => finish(undefined, GONE);
     signal?.addEventListener('abort', onAbort, { once: true });
-    pending.set(id, { key: keyOf(s), sig, close: (note) => finish(undefined, note), resolve: (d) => finish(d, d === undefined ? '🖥 Answer it in the terminal.' : d.behavior === 'allow' ? '✅ Allowed' : '❌ Denied'), label: `🔐 ${label}` });
-    void sendToSession(s, `🔐 ${label}`, {
-      reply_markup: new InlineKeyboard().text('✅ Allow', `perm:${id}:allow`).text('❌ Deny', `perm:${id}:deny`).text('🖥 Terminal', `perm:${id}:term`),
-    }).then((m) => { const p = pending.get(id); if (p && m) { p.messageId = m.message_id; pin(m.message_id); } });
+    const code = newCode(keyOf(s));
+    pending.set(id, { key: keyOf(s), sig, close: (note) => finish(undefined, note), resolve: (d) => finish(d, d === undefined ? '🖥 Answer it in the terminal.' : d.behavior === 'allow' ? '✅ Allowed' : '❌ Denied'), label: `🔐 ${code} · ${label}` });
+    const kb = () => new InlineKeyboard().text('✅ Allow', `perm:${id}:allow`).text('❌ Deny', `perm:${id}:deny`).text('🖥 Terminal', `perm:${id}:term`);
+    openReqs.set(id, {
+      id, s, key: keyOf(s), code, at: Date.now(),
+      render: () => ({ text: `🔐 ${code} · ${label}${waitingLine(keyOf(s))}`, kb: kb() }),
+      msg: () => pending.get(id)?.messageId,
+      setMsg: (m) => { const p = pending.get(id); if (p) p.messageId = m; },
+      typed: (t) => {
+        const p = pending.get(id);
+        if (!p) return undefined;
+        if (/^(allow|ok|yes|y|có|co|được|duoc|đồng ý|dong y|✅)$/i.test(t.trim())) { p.resolve({ behavior: 'allow' }); return undefined; }
+        if (/^(deny|no|n|không|khong|từ chối|tu choi|❌)$/i.test(t.trim())) { p.resolve({ behavior: 'deny', message: 'Denied from Telegram' }); return undefined; }
+        return `${code} is a permission request: answer "${code}: allow" or "${code}: deny".`;
+      },
+    });
+    void sendToSession(s, `🔐 ${code} · ${label}${waitingLine(keyOf(s))}`, { reply_markup: kb() })
+      .then((m) => { const p = pending.get(id); if (p && m) { p.messageId = m.message_id; reqMsgIds.add(m.message_id); pin(m.message_id); } });
   }); }
 
   // ---------- files from sessions (send-to-telegram, /get) ----------
@@ -1693,9 +1820,22 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
     if (!node.online) return explainMissing(ctx);
     if (s.status === 'exited') return ctx.reply('Session has exited. /resume first.');
     if (s.waitingFor === TRUST_MSG) return ctx.reply('Claude is waiting for the folder-trust answer: /trust');
-    // a text reply while a question is open is a free-form ("Other") answer to it
-    const q = [...questions.values()].find((st) => st.key === keyOf(s));
-    if (q) { q.answer(ctx.message.text); await ctx.react('👀').catch(() => {}); return; }
+    // Answers to open requests: "Q2: …" picks one; a reply to a request's message answers that one;
+    // otherwise plain text answers the oldest open question (option numbers pick options).
+    const open = openIn(keyOf(s));
+    if (open.length) {
+      const coded = codedAnswer(ctx.message.text);
+      const replyTo = ctx.message.reply_to_message?.message_id;
+      const target = coded ? open.find((r) => r.code === coded.code) : replyTo ? open.find((r) => r.msg() === replyTo) : undefined;
+      if (coded && !target) return ctx.reply(`❌ ${coded.code} is not waiting. Open here: ${open.map((r) => r.code).join(', ')}`);
+      const r = target ?? open.find((x) => questions.has(x.id));
+      if (r) {
+        const err = r.typed(coded ? coded.rest : ctx.message.text);
+        if (err) return ctx.reply(err);
+        await ctx.react('👀').catch(() => {});
+        return;
+      }
+    }
     // A dialog open in the terminal (question handed back, permission prompt...) would take this text as
     // its answer: keystrokes pick options and Enter submits. Hold it and offer the keys instead.
     // any status: Claude Code also opens dialogs that send no notification (e.g. auto-mode setup after a turn)

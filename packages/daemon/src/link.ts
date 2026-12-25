@@ -109,12 +109,12 @@ export function startLink(opts: LinkOptions, mgr: SessionManager, log: Log): Lin
     for (const q of old) mgr.relayFailed(q.e.project, q.e.msg, `the link to the hub has been down for ${RELAY_HOLD_MS / 60_000} minutes`);
   }, 15_000);
   expire.unref();
-  mgr.permissionHandler = (s: Session, tool: string, input: any, signal?: AbortSignal) => {
+  mgr.permissionHandler = (s: Session, tool: string, input: any, signal?: AbortSignal, context?: string) => {
     if (!peer) return Promise.resolve(undefined);
     const p = peer;
     const reqId = crypto.randomBytes(6).toString('hex');
     signal?.addEventListener('abort', () => p.notify('permission-cancel', reqId), { once: true });
-    return p.call<PermissionDecision | null>('permission', [s.id, tool, input, reqId], (questionTimeout({ telegram: { permissionTimeout: opts.permissionTimeout, questionTimeout: opts.questionTimeout } }) + 5) * 1000)
+    return p.call<PermissionDecision | null>('permission', [s.id, tool, input, reqId, context], (questionTimeout({ telegram: { permissionTimeout: opts.permissionTimeout, questionTimeout: opts.questionTimeout } }) + 5) * 1000)
       .then((d) => d ?? undefined)
       .catch(() => undefined);
   };

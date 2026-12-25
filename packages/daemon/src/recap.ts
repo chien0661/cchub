@@ -45,6 +45,44 @@ export function transcriptDialogue(file: string, maxChars = 40_000): string {
   return out.length > maxChars ? out.slice(out.length - maxChars) : out;
 }
 
+/**
+ * What Claude wrote in the current turn before it stopped to ask (the explanation a question refers to),
+ * plus the user's prompt that started the turn. Empty when the transcript has nothing usable.
+ */
+export function questionContext(file: string | undefined, maxChars = 900): string {
+  if (!file) return '';
+  let raw: string;
+  try {
+    const fd = fs.openSync(file, 'r');
+    try {
+      const size = fs.fstatSync(fd).size;
+      const len = Math.min(size, 2 * 1024 * 1024);
+      const buf = Buffer.alloc(len);
+      fs.readSync(fd, buf, 0, len, size - len);
+      raw = buf.toString('utf8');
+    } finally { fs.closeSync(fd); }
+  } catch { return ''; }
+  let prompt = '';
+  let said: string[] = [];
+  let lastSaid = '';
+  for (const line of raw.split('\n')) {
+    if (!line.startsWith('{')) continue;
+    let d: any;
+    try { d = JSON.parse(line); } catch { continue; }
+    if ((d.type !== 'user' && d.type !== 'assistant') || d.isSidechain || d.isMeta) continue;
+    const c = d.message?.content;
+    const text = (typeof c === 'string' ? c
+      : Array.isArray(c) ? c.filter((b: any) => b?.type === 'text' && typeof b.text === 'string').map((b: any) => b.text).join('\n') : '').trim();
+    if (!text || /^<(command-|local-command|system-reminder)/.test(text)) continue;
+    if (d.type === 'user') { prompt = text; said = []; } // a new turn
+    else { said.push(text); lastSaid = text; }
+  }
+  let ctx = (said.length ? said.join('\n\n') : lastSaid).trim();
+  if (ctx.length > maxChars) ctx = `…${ctx.slice(ctx.length - maxChars)}`;
+  const p = prompt.replace(/\s+/g, ' ').trim();
+  return [p ? `🗣 You: ${p.length > 200 ? `${p.slice(0, 200)}…` : p}` : '', ctx ? `💬 Claude: ${ctx}` : ''].filter(Boolean).join('\n');
+}
+
 export async function recapTranscript(file: string | undefined, command: string, model = 'haiku'): Promise<string> {
   if (!file || !fs.existsSync(file)) throw new Error('no conversation yet (send Claude a message first)');
   const dialogue = transcriptDialogue(file);

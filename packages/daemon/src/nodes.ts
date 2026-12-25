@@ -232,7 +232,7 @@ export interface FleetEvents {
 
 export type FleetDeliverHandler = (s: FSession, msg: OutMessage) => Promise<DeliveryResult>;
 
-export type FleetPermissionHandler = (s: FSession, toolName: string, toolInput: any, signal?: AbortSignal) => Promise<PermissionDecision | undefined>;
+export type FleetPermissionHandler = (s: FSession, toolName: string, toolInput: any, signal?: AbortSignal, context?: string) => Promise<PermissionDecision | undefined>;
 
 export class Fleet extends EventEmitter<FleetEvents> {
   readonly nodes = new Map<string, NodeApi>();
@@ -383,7 +383,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
     mgr.on('claim-event', (e) => this.emit('claim-event', this.localMachine, e));
     mgr.on('duplicate', (e) => this.emit('duplicate', this.localMachine, e));
     mgr.on('relay', (e: RelayEvent) => this.relay(this.localMachine, e.project, e.msg));
-    mgr.permissionHandler = (s, tool, input, signal) => this.permissionHandler ? this.permissionHandler(tag(s), tool, input, signal) : Promise.resolve(undefined);
+    mgr.permissionHandler = (s, tool, input, signal, context) => this.permissionHandler ? this.permissionHandler(tag(s), tool, input, signal, context) : Promise.resolve(undefined);
     mgr.deliverHandler = (s, msg) => this.deliver(tag(s), msg);
     return n;
   }

@@ -6,6 +6,7 @@ import {
   Tmux, bridgeName, releaseClaims, sessionRoot, launchSession, loadSessions, saveSessions, removeWorktree, findProject, externalSessions, duplicateProcesses, gitCheckout, stopProcess, projectForDir, isDir, conversationCwd, ttyOf, appendMailbox, recentMailboxIds, normalizeMode, PERMISSION_MODES, readAttachments, writeAttachments, writeRemotePeers, type BridgeMessage, type RemotePeer,
   type HubConfig, type Session, type NewSessionOptions, type ExternalSession, MODEL_ALIASES, normalizeModel } from '@cchub/core';
 import { reloadSession } from './reload.js';
+import { questionContext } from './recap.js';
 import { BridgeWatcher, type BoardInfo, type BridgeOptions, type ClaimEvent, type PeerInfo, type PeerMessage, type RelayEvent } from './bridge.js';
 import { prepareFiles, type DeliveryResult, type OutMessage } from './outbox.js';
 
@@ -31,7 +32,8 @@ export type PermissionDecision = { behavior: 'allow'; updatedInput?: Record<stri
  * Must settle within the configured timeout.
  */
 /** `signal` aborts when Claude stops waiting (its hook call went away): close the request wherever it is shown. */
-export type PermissionHandler = (s: Session, toolName: string, toolInput: any, signal?: AbortSignal) => Promise<PermissionDecision | undefined>;
+/** `context`: what Claude said before asking (questions only), so the user knows what it is about. */
+export type PermissionHandler = (s: Session, toolName: string, toolInput: any, signal?: AbortSignal, context?: string) => Promise<PermissionDecision | undefined>;
 
 /** Sends files/text from a session to the user (Telegram topic). */
 export type DeliverHandler = (s: Session, msg: OutMessage) => Promise<DeliveryResult>;
@@ -655,7 +657,8 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
         if (!this.permissionHandler) return {};
         let decision: PermissionDecision | undefined;
         try {
-          decision = await this.permissionHandler(s, body.tool_name, body.tool_input, signal);
+          const context = body.tool_name === 'AskUserQuestion' ? questionContext(body.transcript_path ?? s.transcriptPath) : undefined;
+          decision = await this.permissionHandler(s, body.tool_name, body.tool_input, signal, context);
         } catch {
           decision = undefined;
         }

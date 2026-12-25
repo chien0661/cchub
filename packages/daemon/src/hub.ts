@@ -72,13 +72,13 @@ export function startHub(getHub: () => HubServerConfig | undefined, fleet: Fleet
 
     peer.handler = async (m, a) => {
       if (m === 'permission') {
-        const [id, tool, input, reqId] = a as [string, string, any, string | undefined];
+        const [id, tool, input, reqId, context] = a as [string, string, any, string | undefined, string | undefined];
         const s = n.cache.get(id);
         if (!s || !fleet.permissionHandler) return null;
         const ac = new AbortController();
         const key = reqId ?? `anon-${++anon}`;
         asks.set(key, ac);
-        try { return (await fleet.permissionHandler(tag(s), tool, input, ac.signal)) ?? null; } finally { asks.delete(key); }
+        try { return (await fleet.permissionHandler(tag(s), tool, input, ac.signal, typeof context === 'string' ? context.slice(0, 2000) : undefined)) ?? null; } finally { asks.delete(key); }
       }
       if (m === 'librarySync') return fleet.syncLibrary(machine);
       if (m === 'deliver') {

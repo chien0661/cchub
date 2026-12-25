@@ -1,0 +1,56 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { describe, expect, it } from 'vitest';
+import { codedAnswer, questionText, questionsOverview, typedAnswer } from './telegram.js';
+import { questionContext } from './recap.js';
+
+describe('answers typed in a topic', () => {
+  it('reads Q codes', () => {
+    expect(codedAnswer('Q2: allow')).toEqual({ code: 'Q2', rest: 'allow' });
+    expect(codedAnswer('q1 2')).toEqual({ code: 'Q1', rest: '2' });
+    expect(codedAnswer('Q3-giữ nháp')).toEqual({ code: 'Q3', rest: 'giữ nháp' });
+    expect(codedAnswer('Quá tốt')).toBeUndefined();
+    expect(codedAnswer('Q2')).toBeUndefined();
+  });
+  it('turns option numbers into the options', () => {
+    const o = ['Giữ nháp', 'Bỏ nháp', 'Khác'];
+    expect(typedAnswer('2', o, false)).toBe('Bỏ nháp');
+    expect(typedAnswer('1,3', o, true)).toBe('Giữ nháp, Khác');
+    expect(typedAnswer('1,3', o, false)).toBe('1,3'); // single choice: not a pick
+    expect(typedAnswer('7', o, false)).toBe('7');
+    expect(typedAnswer('làm cái thứ 2 nhưng nhỏ hơn', o, false)).toBe('làm cái thứ 2 nhưng nhỏ hơn');
+  });
+});
+
+describe('question messages', () => {
+  it('put the context first and list a set up front', () => {
+    const q = { question: 'Keep drafts?', header: 'Drafts', options: [{ label: 'Keep' }, { label: 'Drop' }] };
+    const t = questionText(q, 'Q1 · ', '💬 Claude: the editor saves drafts today');
+    expect(t.indexOf('💬 Claude')).toBe(0);
+    expect(t).toContain('❓ Q1 · [Drafts] Keep drafts?');
+    const o = questionsOverview([q, { question: 'Which color?' }], '💬 Claude: x');
+    expect(o).toContain('2 questions');
+    expect(o).toContain('1. [Drafts] Keep drafts?');
+    expect(o).toContain('2. Which color?');
+  });
+});
+
+describe('questionContext', () => {
+  it('takes what Claude said in the current turn and the prompt that started it', () => {
+    const f = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'qc-')), 't.jsonl');
+    const line = (o: object) => JSON.stringify(o) + '\n';
+    fs.writeFileSync(f,
+      line({ type: 'user', message: { content: 'old prompt' } }) +
+      line({ type: 'assistant', message: { content: [{ type: 'text', text: 'old answer' }] } }) +
+      line({ type: 'user', message: { content: 'thêm trang đăng nhập' } }) +
+      line({ type: 'assistant', message: { content: [{ type: 'text', text: 'Có hai cách làm: A dùng OTP, B dùng mật khẩu.' }, { type: 'tool_use', name: 'AskUserQuestion' }] } }) +
+      line({ type: 'user', isSidechain: true, message: { content: 'subagent noise' } }) +
+      line({ type: 'user', message: { content: [{ type: 'tool_result', content: 'x' }] } }));
+    const c = questionContext(f);
+    expect(c).toContain('🗣 You: thêm trang đăng nhập');
+    expect(c).toContain('💬 Claude: Có hai cách làm');
+    expect(c).not.toContain('old answer');
+    expect(questionContext('/nope.jsonl')).toBe('');
+  });
+});
