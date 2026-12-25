@@ -108,6 +108,11 @@ export function tmuxName(s: string): string {
   return s.replace(/[^A-Za-z0-9_-]/g, '-');
 }
 
+/** Bytes a terminal sends for cursor keys (normal cursor mode), as hex for psmux send-keys -H. */
+export const WIN_KEY_BYTES: Record<string, string[]> = {
+  Up: ['1b', '5b', '41'], Down: ['1b', '5b', '42'], Right: ['1b', '5b', '43'], Left: ['1b', '5b', '44'],
+  PageUp: ['1b', '5b', '35', '7e'], PageDown: ['1b', '5b', '36', '7e'],
+};
 export const MUX_TIMEOUT = 8_000;
 const MUX_START_TIMEOUT = 25_000;
 
@@ -218,7 +223,14 @@ export class Tmux {
   }
 
   sendKeys(target: string, ...keys: string[]): void {
-    this.ok('send-keys', '-t', target, ...keys);
+    if (!isWin) { this.ok('send-keys', '-t', target, ...keys); return; }
+    // psmux: named cursor keys did not reach Claude on Windows; write the bytes a terminal sends
+    // (ESC [ B…) with -H, and fall back to the key name if this psmux has no -H
+    for (const k of keys) {
+      const hex = WIN_KEY_BYTES[k];
+      if (hex && this.run('send-keys', '-t', target, '-H', ...hex).code === 0) continue;
+      this.ok('send-keys', '-t', target, k);
+    }
   }
 
   capture(target: string, lines = 60): string {

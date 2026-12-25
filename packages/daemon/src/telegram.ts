@@ -1895,7 +1895,14 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
     // any status: Claude Code also opens dialogs that send no notification (e.g. auto-mode setup after a turn)
     const screen = s.status === 'starting' ? '' : await node.screen(s.id, 40).catch(() => '');
     if (screen && dialogOnScreen(screen)) {
-      return ctx.reply(`⚠ Your message was NOT sent: Claude is waiting on this dialog (typing would go into it):\n\n${escHtml(dialogText(screen))}\n\nAnswer with the buttons (↑ ↓ ↵, numbers, ⎋ Esc to close it), then send your message again.`, { reply_markup: dialogKeys(), parse_mode: 'HTML' });
+      // a bare option number picks it in the terminal dialog; show the result
+      if (/^[1-9]$/.test(ctx.message.text.trim())) {
+        await node.keys(s.id, [ctx.message.text.trim()]);
+        await new Promise((r) => setTimeout(r, 800));
+        const now = await node.screen(s.id, 60).catch(() => '');
+        return ctx.reply(screenMessage(s.id, now), { link_preview_options: { is_disabled: true }, reply_markup: screenKeys() });
+      }
+      return ctx.reply(`⚠ Your message was NOT sent: Claude is waiting on this dialog (typing would go into it):\n\n${escHtml(dialogText(screen))}\n\nAnswer with the buttons (↑ ↓ ↵, numbers, ⎋ Esc to close it) or send just the option number, then send your message again.`, { reply_markup: dialogKeys(), parse_mode: 'HTML' });
     }
     try {
       const r: any = await node.send(s.id, await replyText(ctx.message, ctx.message.text, s, node));
