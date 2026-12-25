@@ -36,6 +36,13 @@ function tidyPane(lines: string[]): string {
   return reflow(dedent(cleaned)).join('\n').replace(/\n{3,}/g, '\n\n').trim();
 }
 
+/** Only the main (left) pane: where Claude's dialogs are; side panels (documents, previews) left out. */
+export function mainPane(screen: string): string {
+  const lines = screen.split('\n').map((l) => l.replace(/\s+$/, '')).map((l) => (EDGE_LEFT.test(l) ? l.replace(EDGE_LEFT, '').replace(EDGE_RIGHT, '') : l));
+  const multi = lines.filter((l) => BAR.test(l)).length;
+  return tidyPane(multi >= 4 ? lines.map((l) => l.split(BAR)[0]) : lines);
+}
+
 export function tidyScreen(screen: string): string {
   // a right border only goes with a left one (else a trailing bar is a pane divider with an empty right side)
   const lines = screen.split('\n').map((l) => l.replace(/\s+$/, '')).map((l) => (EDGE_LEFT.test(l) ? l.replace(EDGE_LEFT, '').replace(EDGE_RIGHT, '') : l));

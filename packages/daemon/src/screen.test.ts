@@ -38,3 +38,19 @@ describe('tidyScreen', () => {
     expect(tidyScreen(screen)).toBe('Do you want to proceed?\n❯ 1. Yes\n  2. No');
   });
 });
+
+describe('mainPane', () => {
+  it('keeps the dialog of the left pane and drops the side panel', async () => {
+    const { mainPane } = await import('./screen.js');
+    const screen = [
+      '● Hỏi nốt bốn câu.                    │ TASK-663 — Nút Tải về Word',
+      '  Ask  Quyền đọc gen ✔   Xoá hồ sơ    │ Việc này đã có nền sẵn',
+      '  ❯ 1. Tự huỷ yêu cầu                 │ Hệ thống đã sinh được tệp Word',
+      '    2. Không cho xoá                  │ Máy chủ đã có sẵn thư viện',
+      '  ↑/↓ to navigate · enter to select   │ ↓ 20 more',
+    ].join('\n');
+    const out = mainPane(screen);
+    expect(out).toContain('❯ 1. Tự huỷ yêu cầu');
+    expect(out).not.toContain('TASK-663');
+  });
+});

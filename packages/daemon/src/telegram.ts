@@ -8,7 +8,7 @@
  * Only users in config.telegram.allowedUsers are obeyed.
  * Sessions may live on this machine or on nodes connected to the hub (see nodes.ts).
  */
-import { tidyScreen } from './screen.js';
+import { mainPane, tidyScreen } from './screen.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -666,9 +666,12 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
     .text('1', 'sk:1').text('2', 'sk:2').text('3', 'sk:3').text('4', 'sk:4').text('⇥ Tab', 'sk:Tab').text('␣', 'sk:Space').row()
     .text('🔄 Refresh', 'sk:refresh');
   const screenMessage = (id: string, screen: string) => {
-    let text = tidyScreen(screen) || '(empty)';
-    if (text.length > 3600) text = `…${text.slice(text.length - 3600)}`;
-    const dialog = dialogOnScreen(screen) ? '🟠 A dialog is open: ↑ ↓ then ↵ Enter, or a number; ⎋ Esc closes it.' : 'Keys below go to the terminal; the screen refreshes after each one. To answer Claude, just type in this topic.';
+    const open = dialogOnScreen(screen);
+    // a dialog: show just the main pane, from the last thing Claude said, so the question is what you see
+    let text = (open ? mainPane(screen) : tidyScreen(screen)) || '(empty)';
+    if (open) { const at = text.lastIndexOf('\n● '); if (at > 0 && text.length - at < 3400) text = text.slice(at + 1); }
+    if (text.length > 3400) text = `…${text.slice(text.length - 3400)}`;
+    const dialog = open ? '🟠 Dialog open: ↑ ↓ pick · ← → other question · ↵ Enter confirm · ⎋ Esc close. (side panels hidden: /screen raw)' : 'Keys below go to the terminal; the screen refreshes after each one. To answer Claude, just type in this topic.';
     return `🖥 ${id} · ${new Date().toTimeString().slice(0, 8)}\n\n${text}\n\n${dialog}`;
   };
   const escHtml = (t: string) => t.slice(0, 3000).replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]!));
@@ -1662,7 +1665,9 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
         await postLong(s, o.text, '📄 ');
         return;
       }
-      if (kind === 'sk') {
+      // keys under a dialog notice or a /screen view: send, then show the new screen in that message
+      const msgText = ctx.callbackQuery.message && 'text' in ctx.callbackQuery.message ? ctx.callbackQuery.message.text ?? '' : '';
+      if (kind === 'sk' || (kind === 'k' && /^(🟠|⚠ Your message was NOT sent|🖥)/u.test(msgText))) {
         const s = inSession(ctx);
         if (!s) return ctx.answerCallbackQuery({ text: 'Session not found' });
         const node = nodeOf(s);
