@@ -1084,8 +1084,11 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
     }
     const text = tidyScreen(screen);
     const parts = chunk(text || '(empty)', 3800);
+    const dialog = dialogOnScreen(screen);
     for (const [i, part] of parts.entries()) {
-      await ctx.reply(`${i === 0 ? `🖥 ${s.id} screen:\n\n` : ''}${part}${i === parts.length - 1 ? '\n\n(/screen raw = exact terminal)' : ''}`, { link_preview_options: { is_disabled: true } });
+      const last = i === parts.length - 1;
+      const tail = last ? (dialog ? '\n\n🟠 A dialog is open: pick with the buttons (↑ ↓ then ↵, or a number; ⎋ Esc closes it).' : '\n\n(/screen raw = exact terminal)') : '';
+      await ctx.reply(`${i === 0 ? `🖥 ${s.id} screen:\n\n` : ''}${part}${tail}`, { link_preview_options: { is_disabled: true }, ...(last && dialog ? { reply_markup: dialogKeys() } : {}) });
     }
   }));
   cmd('esc', (ctx) => needSession(ctx, async (s, n) => { await n.interrupt(s.id); return ctx.reply('⎋ Esc sent'); }));

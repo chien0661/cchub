@@ -431,7 +431,8 @@ Do it on your own initiative, without being asked: the user judges your work fro
 - Generated documents, exports or reports: the file itself.
 Pure backend, refactoring or config work with nothing to look at needs no images; a clear text reply is enough. When subagents do the UI work, take or collect the screenshots yourself before reporting. Do not send the same image twice.
 Several files in one call arrive as an album. Use -m alone for a short progress note during a long task. Never send secrets (.env, keys, tokens, credentials).
-Writing for a phone: keep tables to 2-3 short columns (put long URLs or text in a list instead). The user cannot run \`! <command>\`, answer a sudo/password prompt or use an interactive login from Telegram; when such a step is needed, give the exact command in a code block, say it must be typed in a terminal on this machine, and offer a way that needs no terminal when there is one.`;
+Writing for a phone: keep tables to 2-3 short columns (put long URLs or text in a list instead). The user cannot run \`! <command>\`, answer a sudo/password prompt or use an interactive login from Telegram; when such a step is needed, give the exact command in a code block, say it must be typed in a terminal on this machine, and offer a way that needs no terminal when there is one.
+Asking the user: when you need a decision, ask with the AskUserQuestion tool (the user gets tap buttons on the phone), short options, one question per decision. Never leave a question only inside a document, plan file, task file or side panel: the user cannot see those from the phone. A long write-up the user must read: send it as a file with send-to-telegram, then ask.`;
 }
 
 
