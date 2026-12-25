@@ -65,6 +65,7 @@ export function questionContext(file: string | undefined, maxChars = 900): strin
   let prompt = '';
   let said: string[] = [];
   let lastSaid = '';
+  let from = ''; // the turn was started by another session's message, not by the user
   for (const line of raw.split('\n')) {
     if (!line.startsWith('{')) continue;
     let d: any;
@@ -76,8 +77,15 @@ export function questionContext(file: string | undefined, maxChars = 900): strin
     if (!text) continue;
     // injected entries (task notifications, hook context, commands, reminders) are not the user's words
     if (/^<[a-z][\w-]*[\s>]/i.test(text)) continue;
-    if (d.type === 'user') { prompt = text; said = []; } // a new turn
-    else { said.push(text); lastSaid = text; }
+    if (d.type === 'user') {
+      // a message from another Claude session (agent-bridge, SendMessage) or a subagent's report
+      const peer = /^Another Claude session sent a message:\s*<agent-message from="?([^">]*)"?>\s*([\s\S]*?)(<\/agent-message>|$)/i.exec(text);
+      if (peer) {
+        if (/^\[Subagent hand-back\]/i.test(peer[2].trim())) continue; // a subagent's report: Claude's own work
+        from = `${peer[1] || 'another session'}: ${peer[2].trim()}`;
+      } else { prompt = text; from = ''; }
+      said = []; // a new turn
+    } else { said.push(text); lastSaid = text; }
   }
   // the newest paragraphs that fit: the explanation right before the question matters most
   const paras = (said.length ? said.join('\n\n') : lastSaid).split(/\n\s*\n/).map((x) => x.trim()).filter(Boolean);
@@ -88,7 +96,12 @@ export function questionContext(file: string | undefined, maxChars = 900): strin
     ctx = next;
   }
   const p = prompt.replace(/\s+/g, ' ').trim();
-  return [p ? `🗣 You: ${p.length > 200 ? `${p.slice(0, 200)}…` : p}` : '', ctx ? `💬 Claude: ${ctx}` : ''].filter(Boolean).join('\n');
+  const f = from.replace(/\s+/g, ' ').trim();
+  return [
+    p ? `🗣 You${f ? ' (earlier)' : ''}: ${p.length > 200 ? `${p.slice(0, 200)}…` : p}` : '',
+    f ? `📨 From session ${f.length > 220 ? `${f.slice(0, 220)}…` : f}` : '',
+    ctx ? `💬 Claude: ${ctx}` : '',
+  ].filter(Boolean).join('\n');
 }
 
 export async function recapTranscript(file: string | undefined, command: string, model = 'haiku'): Promise<string> {

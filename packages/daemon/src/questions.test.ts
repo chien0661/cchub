@@ -82,3 +82,26 @@ describe('questionContext', () => {
     expect(questionContext('/nope.jsonl')).toBe('');
   });
 });
+
+describe('questionContext with messages from other sessions', () => {
+  it('labels a peer message instead of calling it the user, and skips subagent reports', async () => {
+    const fs = await import('node:fs');
+    const os = await import('node:os');
+    const path = await import('node:path');
+    const { questionContext } = await import('./recap.js');
+    const f = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'qc-')), 't.jsonl');
+    const e = (type: string, text: string) => JSON.stringify({ type, message: { role: type, content: text } });
+    fs.writeFileSync(f, [
+      e('user', 'làm báo cáo ADN đi'),
+      e('assistant', 'Đang làm.'),
+      e('user', 'Another Claude session sent a message:\n<agent-message from="claude-c69e5d">\nCần xuất Word cho phiếu kết quả\n</agent-message>'),
+      e('user', 'Another Claude session sent a message:\n<agent-message from="a5ffb9dd">\n[Subagent hand-back] report text\n</agent-message>'),
+      e('assistant', 'Trước khi làm, tôi cần anh chọn định dạng.'),
+    ].join('\n'));
+    const ctx = questionContext(f);
+    expect(ctx).toContain('🗣 You (earlier): làm báo cáo ADN đi');
+    expect(ctx).toContain('📨 From session claude-c69e5d: Cần xuất Word cho phiếu kết quả');
+    expect(ctx).not.toContain('Subagent');
+    expect(ctx).toContain('💬 Claude: Trước khi làm, tôi cần anh chọn định dạng.');
+  });
+});

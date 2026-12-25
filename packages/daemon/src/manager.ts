@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { tidyScreen } from './screen.js';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -680,10 +681,8 @@ export function dialogOnScreen(screen: string): boolean {
 
 /** The dialog part of a terminal screen: last non-empty lines, borders stripped (for a Telegram message). */
 export function dialogText(screen: string, max = 14): string {
-  const lines = screen.split('\n').map((l) => l.replace(/[│╭╮╰╯─━┃┏┓┗┛]+/g, ' ').replace(/\s+$/, '')).filter((l) => l.trim());
-  const tail = lines.slice(-max);
-  const indent = Math.min(...tail.map((l) => /^\s*/.exec(l)![0].length));
-  return tail.map((l) => l.slice(indent)).join('\n');
+  const lines = screen.split('\n').filter((l) => l.replace(/[│╭╮╰╯─━┃┏┓┗┛\s]+/g, ''));
+  return tidyScreen(lines.slice(-max).join('\n'));
 }
 
 /** "Not run · permission denied · rule from <source>" blocks on a Claude screen, with the Reason text. */

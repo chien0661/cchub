@@ -8,6 +8,7 @@
  * Only users in config.telegram.allowedUsers are obeyed.
  * Sessions may live on this machine or on nodes connected to the hub (see nodes.ts).
  */
+import { tidyScreen } from './screen.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -658,6 +659,7 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
     .text('🖥 Screen', 'm:screen').text('↵ Enter', 'k:Enter').text('⎋ Esc', 'k:Escape').row()
     .text('↑', 'k:Up').text('↓', 'k:Down').text('1', 'k:1').text('2', 'k:2').text('3', 'k:3').row()
     .text('␣ Space', 'k:Space').text('⇥ Tab', 'k:Tab').text('4', 'k:4').text('5', 'k:5');
+  const escHtml = (t: string) => t.slice(0, 3000).replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]!));
   const pre = (t: string) => `<pre>${t.slice(0, 3000).replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]!))}</pre>`;
   const lastNotice = new Map<string, { text: string; at: number }>();
   fleet.on('notification', async (s, n) => {
@@ -684,7 +686,7 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
     if (n.type === 'startup_dialog' || n.type === 'screen_dialog') {
       await ensureTopic(s);
       const head = n.type === 'startup_dialog' ? 'Claude is asking something before it starts' : 'Claude opened a dialog in the terminal';
-      await sendToSession(s, `🟠 ${head}:\n${pre(String(n.message ?? ''))}\nPick with ↑ ↓ then ↵ Enter (or press the option number); ⎋ Esc closes it.`, { reply_markup: dialogKeys(), parse_mode: 'HTML' });
+      await sendToSession(s, `🟠 ${head}:\n\n${escHtml(String(n.message ?? ''))}\n\nPick with ↑ ↓ then ↵ Enter (or press the option number); ⎋ Esc closes it.`, { reply_markup: dialogKeys(), parse_mode: 'HTML' });
       return;
     }
     if (!needsUser(n.type, n.message)) return;
@@ -1070,9 +1072,21 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
   };
 
   cmd('screen', (ctx) => needSession(ctx, async (s, node) => {
-    const n = Math.min(Number(ctx.match) || 40, 200);
-    const text = (await node.screen(s.id, n)).split('\n').map((l) => l.replace(/\s+$/, '')).join('\n').replace(/\n{3,}/g, '\n\n');
-    for (const part of chunk(text || '(empty)', 3800)) await ctx.reply('```\n' + part.replace(/```/g, "'''") + '\n```', { parse_mode: 'Markdown' }).catch(() => ctx.reply(part));
+    // "/screen 60" = more lines; "/screen raw" = the terminal exactly as it is (monospace)
+    const args = String(ctx.match ?? '').trim().split(/\s+/);
+    const raw = args.includes('raw');
+    const n = Math.min(Number(args.find((a) => /^\d+$/.test(a))) || 40, 200);
+    const screen = await node.screen(s.id, n);
+    if (raw) {
+      const text = screen.split('\n').map((l) => l.replace(/\s+$/, '')).join('\n').replace(/\n{3,}/g, '\n\n');
+      for (const part of chunk(text || '(empty)', 3800)) await ctx.reply('```\n' + part.replace(/```/g, "'''") + '\n```', { parse_mode: 'Markdown' }).catch(() => ctx.reply(part));
+      return;
+    }
+    const text = tidyScreen(screen);
+    const parts = chunk(text || '(empty)', 3800);
+    for (const [i, part] of parts.entries()) {
+      await ctx.reply(`${i === 0 ? `🖥 ${s.id} screen:\n\n` : ''}${part}${i === parts.length - 1 ? '\n\n(/screen raw = exact terminal)' : ''}`, { link_preview_options: { is_disabled: true } });
+    }
   }));
   cmd('esc', (ctx) => needSession(ctx, async (s, n) => { await n.interrupt(s.id); return ctx.reply('⎋ Esc sent'); }));
   cmd('compact', (ctx) => needSession(ctx, async (s, n) => {
@@ -1857,7 +1871,7 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
     // any status: Claude Code also opens dialogs that send no notification (e.g. auto-mode setup after a turn)
     const screen = s.status === 'starting' ? '' : await node.screen(s.id, 40).catch(() => '');
     if (screen && dialogOnScreen(screen)) {
-      return ctx.reply(`⚠ Your message was NOT sent: Claude is waiting on this dialog (typing would go into it):\n${pre(dialogText(screen))}\nAnswer with the buttons (↑ ↓ ↵, numbers, ⎋ Esc to close it), then send your message again.`, { reply_markup: dialogKeys(), parse_mode: 'HTML' });
+      return ctx.reply(`⚠ Your message was NOT sent: Claude is waiting on this dialog (typing would go into it):\n\n${escHtml(dialogText(screen))}\n\nAnswer with the buttons (↑ ↓ ↵, numbers, ⎋ Esc to close it), then send your message again.`, { reply_markup: dialogKeys(), parse_mode: 'HTML' });
     }
     try {
       const r: any = await node.send(s.id, await replyText(ctx.message, ctx.message.text, s, node));
