@@ -39,6 +39,8 @@ interface TgState {
   topics: Record<string, number>;
   /** Rewrite long replies for the phone (default on). */
   friendly?: boolean;
+  /** topics with easy-to-read replies on while they are off everywhere */
+  easy?: string[];
   /** Session keys whose replies are posted as written. */
   plain?: string[];
   /** Mirror messages between sessions into topics (default on); false = everywhere off. */
@@ -636,7 +638,8 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
   const replyChain = new Map<string, Promise<void>>();
   const originals = new Map<string, { key: string; text: string }>();
   const rewriteSlot = limiter(2);
-  const friendlyOn = (s: FSession) => state.friendly !== false && !state.plain?.includes(keyOf(s));
+  // off by default: Claude's own words, exactly; /friendly turns the rewrite on (a topic or everywhere)
+  const friendlyOn = (s: FSession) => !state.plain?.includes(keyOf(s)) && (state.friendly === true || !!state.easy?.includes(keyOf(s)));
   async function postReply(s: FSession, text: string): Promise<void> {
     if (!friendlyOn(s) || !worthRewriting(text)) { await postLong(s, text, '🤖 '); return; }
     const chat = chatId();
@@ -1142,15 +1145,15 @@ export async function startTelegram(cfg: HubConfig, fleet: Fleet, log: Log): Pro
       const key = keyOf(s);
       const on = want ?? !friendlyOn(s);
       state.plain = (state.plain ?? []).filter((k) => k !== key);
-      if (!on) state.plain.push(key);
-      else if (state.friendly === false) return ctx.reply('Easy-to-read replies are off everywhere; turn them on with /friendly on in General.');
+      state.easy = (state.easy ?? []).filter((k) => k !== key);
+      (on ? state.easy : state.plain).push(key);
       saveState(state);
       return ctx.reply(on ? '✨ Long replies in this topic are rewritten to be easy to read (📄 Full reply shows the original).' : '📝 Replies in this topic are posted exactly as Claude wrote them.');
     }
-    const on = want ?? state.friendly === false;
+    const on = want ?? state.friendly !== true;
     state.friendly = on;
     saveState(state);
-    return ctx.reply(on ? '✨ Long replies are rewritten to be easy to read in every topic (/friendly off inside a topic to skip it).' : '📝 Replies are posted exactly as Claude wrote them, everywhere.');
+    return ctx.reply(on ? '✨ Long replies are rewritten by a small model in every topic (📄 Full reply shows the original; /friendly off inside a topic to skip it).' : '📝 Replies are posted exactly as Claude wrote them, everywhere.');
   });
 
   cmd('peers', async (ctx) => {

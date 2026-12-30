@@ -31,8 +31,11 @@ function reflow(lines: string[]): string[] {
   return out;
 }
 
+/** Terminal chrome that says nothing on a phone. */
+const NOISE = /^\s*(⎿\s+)?(Shell cwd was reset to |Allowed by auto mode|✉ You've got mail)|^\s*[─━═]{10,}/;
+
 function tidyPane(lines: string[]): string {
-  const cleaned = lines.map((l) => (RULE.test(l) ? '' : l.replace(/[─━═]{3,}/g, ' ').replace(/\s+$/, '').replace(/(\S)\s{6,}(?=\S)/g, '$1  ·  ')));
+  const cleaned = lines.filter((l) => !NOISE.test(l)).map((l) => l.replace(/\s*\(ctrl\+o to expand\)/g, '')).map((l) => (RULE.test(l) ? '' : l.replace(/[─━═]{3,}/g, ' ').replace(/\s+$/, '').replace(/(\S)\s{6,}(?=\S)/g, '$1  ·  ')));
   return reflow(dedent(cleaned)).join('\n').replace(/\n{3,}/g, '\n\n').trim();
 }
 
